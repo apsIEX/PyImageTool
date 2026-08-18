@@ -1,3 +1,4 @@
+import itertools
 import numpy as np
 from pyqtgraph.Qt import QtCore, QtWidgets
 from typing import List
@@ -22,16 +23,17 @@ class TabsWidget(QtWidgets.QWidget):
         self.tab3 = QtWidgets.QWidget()
         self.tab4 = QtWidgets.QWidget()
         self.tab5 = QtWidgets.QWidget()
-        self.tabs.setMinimumHeight(200)
-        self.tabs.setMaximumHeight(200)
-        #self.tabs.resize(300,200)
-              
+        # [IEX] height is computed from the real content at the end of __init__
+        # (see _fit_tab_height); the old hard-coded 200 px squashed the taller
+        # tabs until their labels, spin boxes and buttons clipped.
+
         # Add tab1 => Info
         self.tabs.addTab(self.tab1,"Info")
         self.info_tab = InfoTab(self.data, parent=self)
         self.tab1.layout = QtWidgets.QHBoxLayout()
         self.tab1.setLayout(self.tab1.layout)
         self.tab1.layout.addWidget(self.info_tab.cursor_group_box)
+        self.tab1.layout.addWidget(self.info_tab.export_group_box)  # [IEX]
         
         # Add tab2 => Colors
         self.tabs.addTab(self.tab2,"Colors")
@@ -53,32 +55,100 @@ class TabsWidget(QtWidgets.QWidget):
         self.tab4.layout = QtWidgets.QHBoxLayout()
         self.tab4.setLayout(self.tab4.layout)
         self.tab4.layout.addWidget(self.bin_tab.bin_group_box)
-        
+        # [IEX] whole-cube downsample controls + bin-extent guide toggle
+        self.tab4.layout.addWidget(self.bin_tab.downsample_group_box)
+        self.tab4.layout.addWidget(self.bin_tab.bin_guide_checkbox)
+
+        # [IEX] Add tab5 => Normalize
+        self.tabs.addTab(self.tab5, "Normalize")
+        self.normalize_tab = NormalizeTab(self.data, parent=self)
+        self.tab5.layout = QtWidgets.QHBoxLayout()
+        self.tab5.setLayout(self.tab5.layout)
+        self.tab5.layout.addWidget(self.normalize_tab.norm_group_box)
+
+        # [IEX] Every tab scrolls rather than squashing its contents, and the
+        # strip is sized to the tallest tab (within reason) so nothing clips.
+        for tab in (self.tab1, self.tab2, self.tab3, self.tab4, self.tab5):
+            self._make_scrollable(tab)
+        self._fit_tab_height()
+
         # Add tabs to widget
         self.layout.addWidget(self.tabs)
         self.setLayout(self.layout)
 
-        
+    # [IEX]
+    @staticmethod
+    def _make_scrollable(tab):
+        """Move a tab's existing layout into a QScrollArea filling the tab.
+
+        Widgets then always get at least their minimumSizeHint (no clipped
+        text); if the tab strip is shorter than the content, the user scrolls.
+        """
+        inner = QtWidgets.QWidget()
+        inner.setLayout(tab.layout)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+        scroll.setWidget(inner)
+        outer = QtWidgets.QVBoxLayout()
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
+        # tab.layout now belongs to `inner`; rebind the attribute to the wrapper
+        tab.layout = outer
+        tab.setLayout(outer)
+        tab.inner = inner
+
+    # [IEX]
+    def _fit_tab_height(self, floor=200, ceiling=300):
+        """Fix the tab strip to the tallest tab's content height, clamped.
+
+        Clamped so a big cube (many axis rows) cannot eat the plot area; the
+        scroll areas absorb whatever does not fit.
+        """
+        content = 0
+        for i in range(self.tabs.count()):
+            inner = getattr(self.tabs.widget(i), 'inner', None)
+            if inner is not None:
+                content = max(content, inner.sizeHint().height())
+        # room for the tab bar + the tab widget's own frame/margins
+        chrome = self.tabs.tabBar().sizeHint().height() + 18
+        h = min(max(content + chrome, floor), ceiling)
+        self.tabs.setMinimumHeight(h)
+        self.tabs.setMaximumHeight(h)
+
+
     @QtCore.pyqtSlot()
     def on_click(self):
         print("\n")
         for currentQTableWidgetItem in self.tableWidget.selectedItems():
             print(currentQTableWidgetItem.row(), currentQTableWidgetItem.column(), currentQTableWidgetItem.text())
 
-    def reset(self):
-        data = self.data
+    def reset(self, data):
+        # [IEX] fixed: correct signature (data arg) and reference the spinboxes
+        # on the sub-tabs where they actually live (info_tab / bin_tab). These
+        # cursor + cursor-binwidth controls track the DISPLAYED (transformed)
+        # cube, so they are re-ranged/re-labelled from the transformed `data`.
+        # The whole-cube downsample / offset / normalize controls operate in
+        # ORIGINAL axis order and are intentionally left untouched here.
+        self.data = data
         for i in range(data.ndim):
-            self.cursor_i[i].setRange(0, data.shape[i] - 1)
-            self.cursor_c[i].setRange(data.coord_min[i], data.coord_max[i])
-            self.bin_i[i].setRange(1, data.shape[i])
-            self.bin_c[i].setRange(data.delta[i], data.coord_max[i] - data.coord_min[i] + data.delta[i])
-            self.cursor_labels[i].setText(data.dims[i])
-            self.bin_labels[i].setText(data.dims[i])
+            self.info_tab.cursor_i[i].setRange(0, data.shape[i] - 1)
+            self.info_tab.cursor_c[i].setRange(data.coord_min[i], data.coord_max[i])
+            self.bin_tab.bin_i[i].setRange(1, data.shape[i])
+            self.bin_tab.bin_c[i].setRange(data.delta[i], data.coord_max[i] - data.coord_min[i] + data.delta[i])
+            self.info_tab.cursor_labels[i].setText(data.dims[i])
+            self.bin_tab.bin_labels[i].setText(data.dims[i])
 
 
 class InfoTab(QtWidgets.QWidget):
     """Based on the input data, create a suitable info bar (maybe with tabs?)"""
-    transpose_request = QtCore.Signal(object)
+    # [IEX] transpose_request moved to AxesTab (where the button lives and where
+    # it is actually emitted); it was never emitted from InfoTab.
+
+    # [IEX] user asked to save the whole processed cube (all transforms applied)
+    export_cube_request = QtCore.Signal()
 
     def __init__(self, data: RegularDataArray, parent=None):
         super().__init__(parent)
@@ -118,31 +188,204 @@ class InfoTab(QtWidgets.QWidget):
             self.cursor_i.append(i_sb)
             self.cursor_c.append(c_sb)
 
+        # --- [IEX] whole-cube export -----------------------------------------
+        # Lives on Info because it concerns the cube as a whole rather than any
+        # one transform; the per-plot exporters stay in Plot_IT.
+        self.export_group_box = QtWidgets.QGroupBox("Export")
+        self.export_layout = QtWidgets.QVBoxLayout()
+        self.export_group_box.setLayout(self.export_layout)
+        self.export_cube_button = QtWidgets.QPushButton("Save cube (.npz)")
+        self.export_cube_button.setToolTip(
+            "Save the whole cube with every transform applied, plus its "
+            "coordinate scales and a record of the transforms")
+        self.export_cube_button.clicked.connect(self.export_cube_request)
+        self.export_layout.addWidget(self.export_cube_button)
+        self.export_layout.addStretch(1)
+
 
 class AxesTab(QtWidgets.QWidget):
-    """ """
+    """
+    Axis-ordering + per-axis coordinate offset + in-plane cube rotation controls.
+
+    [IEX] Extended from the stock single "Transpose" button. All three controls
+    operate in ORIGINAL axis order; the emitted requests are consumed by
+    ImageTool, which re-applies the full transform pipeline
+    (original -> downsample -> normalize -> rotate -> offset -> transpose).
+    """
+    # [IEX] transpose_request moved here from InfoTab (this is where it is emitted)
+    transpose_request = QtCore.Signal(object)   # list: new axis order (permutation)
+    offset_request = QtCore.Signal(object)      # list[float]: per-axis coord shift (original order)
+    rotate_request = QtCore.Signal(object)      # (plane_str, angle_deg) or None to clear
+
+    # plane name -> the two ORIGINAL axis indices spanning the rotation plane
+    _PLANE_AXES = {'xy': (0, 1), 'xz': (0, 2), 'yz': (1, 2)}
+
     def __init__(self, data: RegularDataArray, parent=None):
         super().__init__(parent)
-        
+
         self.data = data
+        self.ndim = data.ndim
         # Create the data edit group box
         self.axes_group_box = QtWidgets.QGroupBox("Axes")
         self.axes_layout = QtWidgets.QHBoxLayout()
         self.axes_group_box.setLayout(self.axes_layout)
+
+        # --- axis ordering (transpose) ---------------------------------------
+        # [IEX] restored the old supertools inline axis swap: pick any ordering
+        # of the ORIGINAL dims from the combo and it applies immediately. The
+        # stock modal Transpose dialog is kept underneath as the matrix picker;
+        # the two stay in sync (see set_order).
+        self.order_group_box = QtWidgets.QGroupBox("Axis order")
+        self.order_layout = QtWidgets.QVBoxLayout()
+        self.order_group_box.setLayout(self.order_layout)
+
+        self.identity_order = tuple(range(self.ndim))
+        self.order_perms = list(itertools.permutations(range(self.ndim)))
+        self.order_combo = QtWidgets.QComboBox()
+        for tr in self.order_perms:
+            self.order_combo.addItem(", ".join(str(self.data.dims[i]) for i in tr))
+        self.order_combo.setCurrentIndex(self.order_perms.index(self.identity_order))
+        self.order_combo.currentIndexChanged.connect(self.order_changed)
+        self.order_layout.addWidget(self.order_combo)
+
         self.transpose_button = QtWidgets.QPushButton('Transpose')
         self.transpose_button.clicked.connect(self.transpose_clicked)
-        self.axes_group_box.layout().addWidget(self.transpose_button)
-        self.axes_group_box.layout().addStretch(0)
+        self.order_layout.addWidget(self.transpose_button)
+        self.axes_layout.addWidget(self.order_group_box)
+
+        # --- [IEX] per-axis coordinate offsets -------------------------------
+        # Non-destructive additive shift of each axis's coord_min (original
+        # order). No interpolation; just relabels the coordinate scale.
+        self.offset_group_box = QtWidgets.QGroupBox("Offsets")
+        self.offset_layout = QtWidgets.QGridLayout()
+        self.offset_group_box.setLayout(self.offset_layout)
+        self.offset_labels = []
+        self.offset_c = []  # one QDoubleSpinBox per axis (original order)
+        # [IEX] two label/field pairs per row: a one-per-row stack made the tab
+        # taller than the strip, which squashed the rows until the text clipped.
+        for i in range(self.ndim):
+            label = QtWidgets.QLabel(str(self.data.dims[i]))
+            label.setAlignment(QtCore.Qt.AlignCenter)
+            sb = QtWidgets.QDoubleSpinBox()
+            sb.setDecimals(4)
+            sb.setRange(-1.0e9, 1.0e9)
+            step = abs(float(self.data.delta[i])) if float(self.data.delta[i]) else 1.0
+            sb.setSingleStep(step)
+            sb.setValue(0.0)
+            self.offset_layout.addWidget(label, i // 2, 2 * (i % 2))
+            self.offset_layout.addWidget(sb, i // 2, 2 * (i % 2) + 1)
+            self.offset_labels.append(label)
+            self.offset_c.append(sb)
+        self.offset_apply_button = QtWidgets.QPushButton('Apply Offsets')
+        self.offset_apply_button.clicked.connect(self.offset_clicked)
+        self.offset_layout.addWidget(self.offset_apply_button,
+                                     (self.ndim + 1) // 2, 0, 1, 4)
+        self.axes_layout.addWidget(self.offset_group_box)
+
+        # --- [IEX] in-plane cube rotation ------------------------------------
+        # Rotate the whole cube by `angle` degrees about the normal of the
+        # chosen plane, resampling onto a regular grid (out-of-range -> 0).
+        self.rotate_group_box = QtWidgets.QGroupBox("Rotate")
+        self.rotate_layout = QtWidgets.QGridLayout()
+        self.rotate_group_box.setLayout(self.rotate_layout)
+        self.rotate_plane_label = QtWidgets.QLabel("Plane")
+        self.rotate_plane_combo = QtWidgets.QComboBox()
+        # 3D: all three planes; 2D: only xy
+        planes = ['xy'] if self.ndim < 3 else ['xy', 'xz', 'yz']
+        for p in planes:
+            self.rotate_plane_combo.addItem(p)
+        self.rotate_angle_label = QtWidgets.QLabel("Angle (deg)")
+        self.rotate_angle = QtWidgets.QDoubleSpinBox()
+        self.rotate_angle.setDecimals(2)
+        self.rotate_angle.setRange(-360.0, 360.0)
+        self.rotate_angle.setSingleStep(1.0)
+        self.rotate_angle.setValue(0.0)
+        self.rotate_apply_button = QtWidgets.QPushButton('Apply Rotation')
+        self.rotate_apply_button.clicked.connect(self.rotate_clicked)
+        self.rotate_clear_button = QtWidgets.QPushButton('Clear')
+        self.rotate_clear_button.clicked.connect(self.rotate_cleared)
+        self.rotate_layout.addWidget(self.rotate_plane_label, 0, 0)
+        self.rotate_layout.addWidget(self.rotate_plane_combo, 0, 1)
+        self.rotate_layout.addWidget(self.rotate_angle_label, 1, 0)
+        self.rotate_layout.addWidget(self.rotate_angle, 1, 1)
+        self.rotate_layout.addWidget(self.rotate_apply_button, 2, 0)
+        self.rotate_layout.addWidget(self.rotate_clear_button, 2, 1)
+        self.axes_layout.addWidget(self.rotate_group_box)
+
+        self.axes_layout.addStretch(0)
 
     def transpose_clicked(self):
         dialog = TransposeDialog(self.data)
         r = dialog.exec()
         if r == 1:
-            tr = dialog.widget.get_transpose()
-            self.transpose_request.emit(tr)
+            self._emit_order(dialog.widget.get_transpose())
+
+    # [IEX]
+    def order_changed(self, idx):
+        if 0 <= idx < len(self.order_perms):
+            self._emit_order(self.order_perms[idx])
+
+    # [IEX]
+    def _emit_order(self, tr):
+        """Apply a permutation of the original axes, keeping the combo in sync.
+
+        Identity is emitted as None so ImageTool clears the transpose step
+        rather than carrying a no-op through the pipeline.
+        """
+        tr = tuple(tr)
+        self.set_order(tr)
+        self.transpose_request.emit(None if tr == self.identity_order else list(tr))
+
+    # [IEX]
+    def set_order(self, tr):
+        """Show `tr` (a permutation, or None for identity) in the combo.
+
+        Signals are blocked, so this is safe to call from whoever applied the
+        permutation -- including ImageTool.set_transpose, so programmatic
+        changes show up in the tab too.
+        """
+        key = self.identity_order if tr is None else tuple(tr)
+        if key not in self.order_perms:
+            return
+        idx = self.order_perms.index(key)
+        if idx == self.order_combo.currentIndex():
+            return
+        self.order_combo.blockSignals(True)
+        self.order_combo.setCurrentIndex(idx)
+        self.order_combo.blockSignals(False)
+
+    # [IEX]
+    def offset_clicked(self):
+        offsets = [float(sb.value()) for sb in self.offset_c]
+        self.offset_request.emit(offsets)
+
+    # [IEX]
+    def rotate_clicked(self):
+        plane = self.rotate_plane_combo.currentText()
+        angle = float(self.rotate_angle.value())
+        self.rotate_request.emit((plane, angle))
+
+    # [IEX]
+    def rotate_cleared(self):
+        self.rotate_angle.setValue(0.0)
+        self.rotate_request.emit(None)
 
 class BinTab(QtWidgets.QWidget):
-    """Based on the input data, create a suitable info bar (maybe with tabs?)"""
+    """
+    Cursor bin-width controls (stock) plus [IEX] whole-cube downsampling and a
+    toggle to draw the current cursor bin extents as guide lines across every
+    plot.
+
+    - bin_i / bin_c: stock per-axis cursor bin width (index / coordinate). These
+      operate on the DISPLAYED (transformed) cube, so they are re-ranged on
+      reset() from the transformed data.
+    - downsample_i: [IEX] integer block-average factor per axis, applied to the
+      ENTIRE cube in ORIGINAL axis order (so downstream plots all shrink).
+    - bin_guide_checkbox: [IEX] draw lo/hi guide lines at the cursor bin extents.
+    """
+    # [IEX]
+    downsample_request = QtCore.Signal(object)  # list[int]: block factors (original order)
+    bin_guide_request = QtCore.Signal(bool)     # show/hide bin-extent guide lines
 
     def __init__(self, data: RegularDataArray, parent=None):
         super().__init__(parent)
@@ -171,6 +414,144 @@ class BinTab(QtWidgets.QWidget):
             self.bin_i.append(i_sb)
             self.bin_c.append(c_sb)
         self.final_column = QtWidgets.QVBoxLayout()
+
+        # --- [IEX] whole-cube downsample (block-average) ---------------------
+        # Same formatting as the cursor bin grid, but these are integer block
+        # factors applied to the entire cube (original axis order, fixed labels).
+        self.downsample_group_box = QtWidgets.QGroupBox("Downsample (whole cube)")
+        self.downsample_grid_layout = QtWidgets.QGridLayout()
+        self.downsample_group_box.setLayout(self.downsample_grid_layout)
+        self.downsample_grid_layout.addWidget(QtWidgets.QLabel("Factor"), 0, 0, 1, 4)
+        self.downsample_labels = []
+        self.downsample_i: List[QtWidgets.QSpinBox] = []
+        # [IEX] two label/field pairs per row, as on the Offsets grid, to keep
+        # the tab short enough that its rows are not squashed into clipped text.
+        for i in range(data.ndim):
+            label = QtWidgets.QLabel(str(self.data.dims[i]))
+            label.setAlignment(QtCore.Qt.AlignCenter)
+            f_sb = QtWidgets.QSpinBox()
+            f_sb.setRange(1, max(1, data.shape[i]))
+            f_sb.setValue(1)
+            self.downsample_grid_layout.addWidget(label, i // 2 + 1, 2 * (i % 2))
+            self.downsample_grid_layout.addWidget(f_sb, i // 2 + 1, 2 * (i % 2) + 1)
+            self.downsample_labels.append(label)
+            self.downsample_i.append(f_sb)
+        self.downsample_apply_button = QtWidgets.QPushButton('Apply Downsample')
+        self.downsample_apply_button.clicked.connect(self.downsample_clicked)
+        self.downsample_grid_layout.addWidget(self.downsample_apply_button,
+                                              (data.ndim + 1) // 2 + 1, 0, 1, 4)
+
+        # --- [IEX] bin-extent guide-line toggle ------------------------------
+        self.bin_guide_checkbox = QtWidgets.QCheckBox("Show bin extents in plots")
+        # default on: matches ImageTool._bin_guides_on. Set before the connect
+        # below so no signal fires here; ImageTool syncs via _apply_bin_guides().
+        self.bin_guide_checkbox.setChecked(True)
+        self.bin_guide_checkbox.toggled.connect(self.bin_guide_request)
+
+    # [IEX]
+    def downsample_clicked(self):
+        factors = [int(sb.value()) for sb in self.downsample_i]
+        self.downsample_request.emit(factors)
+
+
+class NormalizeTab(QtWidgets.QWidget):
+    """
+    [IEX] Whole-cube normalization tab.
+
+    The user picks an axis and a coordinate window [lo, hi] along it; the mean of
+    the cube over that window (a slab collapsed along the chosen axis) becomes the
+    normalization factor, applied to the ENTIRE cube in ORIGINAL axis order:
+        - 'divide'   : cube / factor  (with a small-signal floor to avoid blow-up)
+        - 'subtract' : cube - factor
+    Emitting None (enable unchecked) clears normalization.
+    """
+    # [IEX] payload: (axis:int, lo:float, hi:float, mode:str, floor:float) or None
+    normalize_request = QtCore.Signal(object)
+
+    def __init__(self, data: RegularDataArray, parent=None):
+        super().__init__(parent)
+        self.data = data
+
+        self.norm_group_box = QtWidgets.QGroupBox("Normalize (whole cube)")
+        grid = QtWidgets.QGridLayout()
+        self.norm_group_box.setLayout(grid)
+
+        # [IEX] Two label/field pairs per row. A single-column stack of seven
+        # rows was taller than the tab strip and got squashed until the text
+        # clipped; four rows fits without stealing height from the plots.
+        self.norm_enable = QtWidgets.QCheckBox("Enable")
+        self.norm_enable.setChecked(False)
+        grid.addWidget(self.norm_enable, 0, 0, 1, 2)
+
+        grid.addWidget(QtWidgets.QLabel("Mode"), 0, 2)
+        self.norm_mode = QtWidgets.QComboBox()
+        self.norm_mode.addItems(['divide', 'subtract'])
+        grid.addWidget(self.norm_mode, 0, 3)
+
+        grid.addWidget(QtWidgets.QLabel("Axis"), 1, 0)
+        self.norm_axis = QtWidgets.QComboBox()
+        for i in range(data.ndim):
+            self.norm_axis.addItem(str(data.dims[i]))
+        grid.addWidget(self.norm_axis, 1, 1)
+
+        grid.addWidget(QtWidgets.QLabel("Floor"), 1, 2)
+        self.norm_floor = QtWidgets.QDoubleSpinBox()
+        self.norm_floor.setDecimals(3)
+        self.norm_floor.setRange(0.0, 1.0)
+        self.norm_floor.setSingleStep(0.01)
+        self.norm_floor.setValue(0.0)
+        grid.addWidget(self.norm_floor, 1, 3)
+
+        grid.addWidget(QtWidgets.QLabel("Lo"), 2, 0)
+        self.norm_lo = QtWidgets.QDoubleSpinBox()
+        self.norm_lo.setDecimals(4)
+        grid.addWidget(self.norm_lo, 2, 1)
+
+        grid.addWidget(QtWidgets.QLabel("Hi"), 2, 2)
+        self.norm_hi = QtWidgets.QDoubleSpinBox()
+        self.norm_hi.setDecimals(4)
+        grid.addWidget(self.norm_hi, 2, 3)
+
+        self.norm_apply_button = QtWidgets.QPushButton("Apply Normalization")
+        self.norm_apply_button.clicked.connect(self.normalize_clicked)
+        grid.addWidget(self.norm_apply_button, 3, 0, 1, 4)
+
+        # initialise lo/hi ranges from the first axis, and keep them in sync
+        self.norm_axis.currentIndexChanged.connect(self._axis_changed)
+        self.update_range()
+
+    def _axis_changed(self, _idx=None):
+        self.update_range()
+
+    def update_range(self):
+        """Set the lo/hi spinbox bounds (and defaults) from the selected axis."""
+        axis = self.norm_axis.currentIndex()
+        if axis < 0:
+            return
+        lo = float(self.data.coord_min[axis])
+        hi = float(self.data.coord_max[axis])
+        if hi < lo:
+            lo, hi = hi, lo
+        step = abs(float(self.data.delta[axis])) or 1.0
+        for sb in (self.norm_lo, self.norm_hi):
+            sb.setRange(lo, hi)
+            sb.setSingleStep(step)
+        self.norm_lo.setValue(lo)
+        self.norm_hi.setValue(hi)
+
+    def normalize_clicked(self):
+        if not self.norm_enable.isChecked():
+            self.normalize_request.emit(None)
+            return
+        payload = (
+            int(self.norm_axis.currentIndex()),
+            float(self.norm_lo.value()),
+            float(self.norm_hi.value()),
+            str(self.norm_mode.currentText()),
+            float(self.norm_floor.value()),
+        )
+        self.normalize_request.emit(payload)
+
 
 class ColorsTab(QtWidgets.QWidget):
     """ """

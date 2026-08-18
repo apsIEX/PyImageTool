@@ -46,6 +46,8 @@ class RegularDataArray(object):
             self.axes = deepcopy(dat.axes)
             self.coord_max = np.array(deepcopy(dat.coord_max))
             self.name = dat.name
+            self.interpolator = None  # [IEX] fix: deep-copy path skipped this,
+            # so RegularDataArray(some_ra).interp(...) raised AttributeError
             return
         # read in numpy array
         elif isinstance(dat, np.ndarray):
@@ -335,6 +337,67 @@ class RegularDataArray(object):
     @property
     def offset(self):
         return self.coord_min
+
+
+def ra_from_npz(src, prefix=''):
+    """[IEX] Rebuild a RegularDataArray from a .npz written by the exporters.
+
+    Reads the layout used by ``ImageTool.export_cube``, ``CubeSlicer.save`` and
+    iexplot's ``save_ra``: ``data`` plus one coordinate vector per dimension
+    (``axis0`` .. ``axisN-1``) plus ``dims``. Any ``transforms`` record is
+    ignored here; read it separately with ``json.loads(str(d['transforms']))``.
+
+    :param src: path to a .npz, or an already-open ``np.load`` NpzFile
+    :param prefix: key prefix, for archives holding several arrays -- e.g.
+        ``'cut_'`` or ``'map_'`` in a CubeSlicer ``which='both'`` export
+    :return: class:`RegularDataArray`
+
+    Raises ValueError with a specific message when the archive does not look
+    like one of ours, rather than failing obscurely further downstream.
+    """
+    d = src if hasattr(src, 'files') else np.load(str(src), allow_pickle=False)
+
+    if prefix + 'data' not in d.files:
+        avail = ', '.join(sorted(d.files)) or '(empty)'
+        # point at the prefixes actually present, e.g. a which='both' archive
+        prefixes = sorted({k[:-4] for k in d.files if k.endswith('data')})
+        hint = ''
+        if prefixes and prefix not in prefixes:
+            hint = ("; this archive holds " +
+                    ', '.join("prefix=%r" % p for p in prefixes))
+        raise ValueError("no %r in the archive (keys: %s)%s"
+                         % (prefix + 'data', avail, hint))
+
+    data = np.asarray(d[prefix + 'data'])
+    delta, coord_min = [], []
+    for i in range(data.ndim):
+        key = '%saxis%d' % (prefix, i)
+        if key not in d.files:
+            raise ValueError("%r is %dD but %r is missing; the archive does not "
+                             "carry a full set of coordinate scales"
+                             % (prefix + 'data', data.ndim, key))
+        ax = np.asarray(d[key], dtype=float)
+        if ax.size != data.shape[i]:
+            raise ValueError("%r has %d points but axis %d of the data is %d long"
+                             % (key, ax.size, i, data.shape[i]))
+        if ax.size < 2:
+            delta.append(1.0)
+        else:
+            step = np.diff(ax)
+            # RegularDataArray assumes a regular grid; a scale that is not
+            # evenly spaced would be silently misrepresented.
+            if not np.allclose(step, step[0], rtol=1e-6, atol=1e-12):
+                raise ValueError("%r is not evenly spaced, so it cannot be a "
+                                 "RegularDataArray axis" % key)
+            delta.append(float(step[0]))
+        coord_min.append(float(ax[0]))
+
+    if prefix + 'dims' in d.files:
+        dims = [str(x) for x in np.asarray(d[prefix + 'dims']).ravel()][:data.ndim]
+    else:
+        dims = None
+
+    return RegularDataArray(data, delta=delta, coord_min=coord_min, dims=dims)
 
 
 def from_numpy_array(dat: np.array, delta=None, coord_min=None, dims=None):

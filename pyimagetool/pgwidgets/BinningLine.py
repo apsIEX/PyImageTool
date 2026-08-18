@@ -15,6 +15,7 @@ class BinningLine(pg.GraphicsObject):
         kwargs = kwargs.copy()
         self._min_binwidth = kwargs.pop('binwidth', 0)
         self._binwidth = self._min_binwidth
+        self._bins_enabled = True  # [IEX] master toggle (Bin tab "Show bin extents")
         bin_pen = kwargs.pop('bin_pen', None)
         if 'movable' not in kwargs:
             kwargs['movable'] = True
@@ -83,16 +84,21 @@ class BinningLine(pg.GraphicsObject):
     def set_binwidth(self, newval):
         """This is a view function, no events fired"""
         self._binwidth = max(0, newval)
-        if self._binwidth > self._min_binwidth:
-            self.set_bin_visibility(True)
-        else:
-            self.set_bin_visibility(False)
+        # [IEX] show the bin-extent lines only when the master toggle is on AND
+        # there is genuine binning (binwidth beyond the single-pixel minimum).
+        self.set_bin_visibility(self._bins_enabled and self._binwidth > self._min_binwidth)
         self.bin1.setValue(self.line.value() - self._binwidth/2)
         self.bin2.setValue(self.line.value() + self._binwidth/2)
         self.prepareGeometryChange()
 
     def set_min_binwidth(self, newval):
         self._min_binwidth = max(0, newval)
+        self.set_binwidth(self._binwidth)
+
+    def set_bins_enabled(self, enabled):
+        """[IEX] master enable/disable for the bin-extent lines. Re-evaluates
+        visibility against the current binwidth."""
+        self._bins_enabled = bool(enabled)
         self.set_binwidth(self._binwidth)
 
     def set_bin_visibility(self, newval):

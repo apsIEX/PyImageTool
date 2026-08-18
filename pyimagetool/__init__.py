@@ -1,9 +1,9 @@
-from pyimagetool.DataMatrix import RegularDataArray
+from pyimagetool.DataMatrix import RegularDataArray, ra_from_npz
 from pyimagetool.ImageTool import ImageTool
 from pyimagetool.PGImageTool import PGImageTool
 from pyimagetool.Tools import IT_container
 
-__all__ = ['ImageTool', 'RegularDataArray', 'tools']
+__all__ = ['ImageTool', 'RegularDataArray', 'ra_from_npz', 'tools']
 
 tools = IT_container()
 

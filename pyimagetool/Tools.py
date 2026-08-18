@@ -179,6 +179,17 @@ class IT_container:
             
         return base, v_next
 
+    @staticmethod
+    def _from_npz(d):
+        """[IEX] Accept a .npz path (or an open NpzFile) as well as array data.
+
+        Anything else is passed straight through, so np.array /
+        RegularDataArray / xarray behave exactly as before.
+        """
+        if isinstance(d, (str, bytes)) or hasattr(d, '__fspath__') or hasattr(d, 'files'):
+            return it.ra_from_npz(d)
+        return d
+
     def _append_instance(self, tool):
         """
         Adds a new instance of imagetool to the instances dictionary
@@ -194,9 +205,12 @@ class IT_container:
         '''
         creates a new instance of imagetool and adds it to the tool class
 
-        d = data array of type np.array or pyimagetool.RegularArray
+        d = data array of type np.array or pyimagetool.RegularArray,
+            or [IEX] a path to a .npz written by ImageTool.export_cube /
+            tools_save_cube (data + axis0..axisN-1 + dims)
 
         '''
+        d = self._from_npz(d)
         obj = it.imagetool(d)
         name = self._append_instance(obj)
         obj.setWindowTitle(name)
