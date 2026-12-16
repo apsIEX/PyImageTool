@@ -103,11 +103,32 @@ def _offset_ra(ra: RegularDataArray, offsets) -> RegularDataArray:
                             dims=ra.dims, name=ra.name)
 
 
-def _rotate_ra(ra: RegularDataArray, plane, angle_deg) -> RegularDataArray:
+def _default_rotate_center(ra: RegularDataArray, plane):
+    """Default rotation pivot in `plane`: (0, 0) when 0 lies within each
+    axis's extent, falling back to that axis's midpoint otherwise."""
+    plane_axes = {'xy': (0, 1), 'xz': (0, 2), 'yz': (1, 2)}
+    if plane not in plane_axes:
+        return (0.0, 0.0)
+    a0, a1 = plane_axes[plane]
+    if a1 >= ra.ndim:
+        return (0.0, 0.0)
+    ctrs = []
+    for a in (a0, a1):
+        lo = float(ra.coord_min[a])
+        hi = float(ra.coord_max[a])
+        if hi < lo:
+            lo, hi = hi, lo
+        ctrs.append(0.0 if lo <= 0.0 <= hi else 0.5 * (lo + hi))
+    return (ctrs[0], ctrs[1])
+
+
+def _rotate_ra(ra: RegularDataArray, plane, angle_deg, center=None) -> RegularDataArray:
     """Rotate the cube about the normal of `plane` by angle_deg, then resample
     onto the original regular grid via linear interpolation (out-of-range -> 0).
 
     plane in {'xy','xz','yz'} selects the in-plane axis pair.
+    center = (c0, c1) pivot in coordinate units along (a0, a1), or None to use
+    _default_rotate_center (0 on each axis that spans 0, else the midpoint).
     """
     plane_axes = {'xy': (0, 1), 'xz': (0, 2), 'yz': (1, 2)}
     if plane not in plane_axes or not angle_deg:
@@ -117,19 +138,93 @@ def _rotate_ra(ra: RegularDataArray, plane, angle_deg) -> RegularDataArray:
         return ra
     theta = np.deg2rad(float(angle_deg))
     c, s = np.cos(theta), np.sin(theta)
-    axes = [np.asarray(ra.axes[k], float) for k in range(ra.ndim)]
-    ctr0 = 0.5 * (axes[a0][0] + axes[a0][-1])
-    ctr1 = 0.5 * (axes[a1][0] + axes[a1][-1])
-    mesh = np.meshgrid(*axes, indexing='ij')
-    u = mesh[a0] - ctr0
-    v = mesh[a1] - ctr1
-    # inverse rotation: for each output grid point, find the source coordinate
-    mesh[a0] = c * u + s * v + ctr0
-    mesh[a1] = -s * u + c * v + ctr1
-    pts = np.stack([m.ravel() for m in mesh], axis=-1)
-    sampled = ra.interp(pts, method='linear').reshape(ra.shape)
-    sampled = np.nan_to_num(sampled, nan=0.0)
-    return RegularDataArray(sampled.astype(np.float32), delta=list(ra.delta),
+    if center is None:
+        ctr0, ctr1 = _default_rotate_center(ra, plane)
+    else:
+        ctr0, ctr1 = float(center[0]), float(center[1])
+    # 2D inverse rotation in the (a0, a1) plane, applied slice-by-slice along
+    # any remaining axes via bilinear interpolation (out-of-bounds -> 0).
+    from scipy.ndimage import map_coordinates
+    ax0 = np.asarray(ra.axes[a0], float)
+    ax1 = np.asarray(ra.axes[a1], float)
+    U, V = np.meshgrid(ax0 - ctr0, ax1 - ctr1, indexing='ij')
+    src0 = c * U + s * V + ctr0
+    src1 = -s * U + c * V + ctr1
+    idx0 = (src0 - float(ra.coord_min[a0])) / float(ra.delta[a0])
+    idx1 = (src1 - float(ra.coord_min[a1])) / float(ra.delta[a1])
+    n0, n1 = ra.shape[a0], ra.shape[a1]
+    eps = 1e-9
+    inside = (idx0 >= -eps) & (idx0 <= (n0 - 1) + eps) & (idx1 >= -eps) & (idx1 <= (n1 - 1) + eps)
+    coords = np.stack([idx0, idx1], axis=0)
+
+    src = np.asarray(ra.data, np.float32)
+    moved = np.moveaxis(src, (a0, a1), (-2, -1))
+    lead_shape = moved.shape[:-2]
+    flat = moved.reshape((-1, n0, n1))
+    out = np.empty_like(flat, dtype=np.float32)
+    for k in range(flat.shape[0]):
+        s_k = map_coordinates(flat[k], coords, order=1, mode='nearest',
+                              prefilter=False)
+        out[k] = np.where(inside, s_k, np.float32(0.0))
+    out = np.moveaxis(out.reshape(lead_shape + (n0, n1)), (-2, -1), (a0, a1))
+    out = np.nan_to_num(out, nan=0.0)
+    return RegularDataArray(out.astype(np.float32), delta=list(ra.delta),
+                            coord_min=list(ra.coord_min), dims=ra.dims, name=ra.name)
+
+
+def _deriv2d_ra(ra: RegularDataArray, mode, axes, sigma=(0.0, 0.0), a0=1.0,
+                weight=1.0, clip=False) -> RegularDataArray:
+    """[IEX] 2D second derivative or 2D curvature in the plane of `axes`.
+
+    Applied to every plane-slice of an N-d cube at once (vectorised along the
+    remaining axes). x = axes[0], y = axes[1]; all derivatives are in PIXEL
+    units after an optional Gaussian pre-smoothing (`sigma` in pixels).
+
+    mode='d2'   -> -(w fxx + fyy)
+    mode='curv' -> -C, with the 2D curvature of Zhang et al.,
+                   Rev. Sci. Instrum. 82, 043712 (2011), written with
+                   Cx = w/c0, Cy = 1/c0 and c0 = a0 * max(w fx^2, fy^2):
+        C = [(c0 + w fx^2) fyy - 2 w fx fy fxy + (c0 + fy^2) w fxx]
+            / (c0 + w fx^2 + fy^2)^1.5
+    The sign is flipped so band maxima come out positive; clip=True zeroes the
+    negative side. c0 is computed PER plane-slice (max over axes a, b only), so
+    dim and bright slices of a cube get the same relative regularization.
+    """
+    if mode not in ('d2', 'curv'):
+        return ra
+    a, b = int(axes[0]), int(axes[1])
+    if a == b or max(a, b) >= ra.ndim or ra.shape[a] < 3 or ra.shape[b] < 3:
+        return ra
+    from scipy.ndimage import gaussian_filter
+    f = np.asarray(ra.data, np.float32)
+    sig = [0.0] * ra.ndim
+    sig[a] = max(0.0, float(sigma[0]))
+    sig[b] = max(0.0, float(sigma[1]))
+    if any(sig):
+        f = gaussian_filter(f, sig, mode='nearest')
+    w = np.float32(weight)
+    fx = np.gradient(f, axis=a)
+    fy = np.gradient(f, axis=b)
+    fxx = np.gradient(fx, axis=a)
+    fyy = np.gradient(fy, axis=b)
+    if mode == 'd2':
+        out = -(w * fxx + fyy)
+    else:
+        fxy = np.gradient(fx, axis=b)
+        fx2 = fx * fx
+        fy2 = fy * fy
+        # one c0 per plane-slice (max over the two plane axes only)
+        c0 = np.float32(a0) * np.maximum(w * fx2.max(axis=(a, b), keepdims=True),
+                                         fy2.max(axis=(a, b), keepdims=True))
+        flat = ~(c0 > 0)  # flat slices: curvature is identically zero
+        c0 = np.where(flat, np.float32(1), c0)
+        out = -((c0 + w * fx2) * fyy - 2 * w * fx * fy * fxy + (c0 + fy2) * w * fxx) \
+              / (c0 + w * fx2 + fy2) ** 1.5
+        out = np.where(flat, np.float32(0), out)
+    if clip:
+        out = np.clip(out, 0, None)
+    out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    return RegularDataArray(out.astype(np.float32), delta=list(ra.delta),
                             coord_min=list(ra.coord_min), dims=ra.dims, name=ra.name)
 
 
@@ -207,9 +302,12 @@ class ImageTool(QtWidgets.QWidget):
         # Transform parameters (all in ORIGINAL axis order; None/empty = identity)
         self._p_downsample = None   # list[int] block factors
         self._p_norm = None         # (axis, lo, hi, mode, floor) or None
-        self._p_rotate = None       # (plane, angle_deg) or None
+        self._p_deriv = None        # dict(mode, axes, sigma, a0, weight, clip) or None
+        self._p_rotate = None       # (plane, angle_deg) or (plane, angle_deg, (c0, c1)) or None
         self._p_offset = None       # list[float] per-axis coord shift
         self._p_transpose = None    # list[int] permutation (view reorder, applied last)
+        self._applied_offset = None     # offset currently reflected in self.data
+        self._applied_transpose = None  # transpose currently reflected in self.data
         self._recomputing = False   # re-entrancy guard around reset()
         # Bin-extent guide lines. We defer entirely to pyimagetool's native
         # BinningLine bin1/bin2 (already at cursor +/- binwidth/2 and gated on
@@ -226,6 +324,8 @@ class ImageTool(QtWidgets.QWidget):
         self.tabs_widget.bin_tab.bin_guide_request.connect(self.set_bin_guides)
         # Normalize tab
         self.tabs_widget.normalize_tab.normalize_request.connect(self.set_normalize)
+        # Derivative tab: 2D second derivative / curvature
+        self.tabs_widget.derivative_tab.derivative_request.connect(self.set_derivative)
 
         # Info tab: save the whole processed cube
         self.tabs_widget.info_tab.export_cube_request.connect(self.export_cube_dialog)
@@ -308,9 +408,48 @@ class ImageTool(QtWidgets.QWidget):
         self._p_norm = payload
         self._recompute()
 
+    def set_derivative(self, payload=None, **kwargs):
+        """Derivative tab -> 2D second derivative / curvature, or None to clear.
+
+        Also callable from code, e.g.
+            tool.set_derivative(mode='curv', axes=[0, 1], sigma=[2, 2], a0=0.1)
+        Unspecified keys take the defaults below.
+        """
+        if payload is None and kwargs:
+            payload = kwargs
+        if payload is not None:
+            p = {'mode': 'd2', 'axes': [0, 1], 'sigma': [1.0, 1.0],
+                 'a0': 1.0, 'weight': 1.0, 'clip': True}
+            p.update(payload)
+            a, b = (int(x) for x in p['axes'])
+            if a == b:
+                self.status_bar.showMessage('Derivative: pick two different axes')
+                return
+            payload = p
+        self._p_deriv = payload
+        self._recompute()
+        if payload is not None:
+            dims = [str(d) for d in self.data_orig.dims]
+            name = '2nd derivative' if payload['mode'] == 'd2' else 'curvature'
+            self.status_bar.showMessage(
+                f"Applied 2D {name} in ({dims[payload['axes'][0]]}, {dims[payload['axes'][1]]})")
+
     def set_rotate(self, payload):
-        """Axes tab -> (plane, angle_deg) or None to clear."""
-        self._p_rotate = payload
+        """Axes tab -> (plane, angle_deg), (plane, angle_deg, (c0, c1)), or None to clear."""
+        if payload is None:
+            self._p_rotate = None
+        elif len(payload) == 2:
+            plane, angle = payload
+            self._p_rotate = (str(plane), float(angle))
+        elif len(payload) == 3:
+            plane, angle, center = payload
+            if center is None:
+                self._p_rotate = (str(plane), float(angle))
+            else:
+                self._p_rotate = (str(plane), float(angle),
+                                  (float(center[0]), float(center[1])))
+        else:
+            raise ValueError(f"Invalid rotate payload: {payload!r}")
         self._recompute()
 
     def set_offset(self, offsets):
@@ -328,12 +467,41 @@ class ImageTool(QtWidgets.QWidget):
 
     def _recompute(self):
         """Rebuild self.data from the pristine copy by applying every active
-        transform in the fixed order: downsample -> normalize -> rotate ->
-        offset -> transpose (view). Then reset() to repaint everything."""
+        transform in the fixed order: downsample -> normalize -> derivative ->
+        offset -> rotate -> transpose (view). Then reset() to repaint everything
+        while preserving cursor / slice positions and binwidths."""
         if self._recomputing:
             return
         self._recomputing = True
         try:
+            ndim = self.data_orig.ndim
+            old_tr = (list(self._applied_transpose)
+                      if self._applied_transpose is not None else list(range(ndim)))
+            old_off = (list(self._applied_offset)
+                       if self._applied_offset is not None else [0.0] * ndim)
+            new_tr = (list(self._p_transpose)
+                      if self._p_transpose is not None else list(range(ndim)))
+            new_off = (list(self._p_offset)
+                       if self._p_offset is not None else [0.0] * ndim)
+
+            # Snapshot cursor positions & binwidths in ORIGINAL axis order,
+            # shifting by any offset delta so the cursor stays on the same
+            # physical slice/feature.
+            old_pos = [float(p.value) for p in self.pg_win.cursor.pos]
+            old_bw = [float(b.value) for b in self.pg_win.cursor.binwidth]
+            orig_pos = [0.0] * ndim
+            orig_bw = [0.0] * ndim
+            for d, orig_ax in enumerate(old_tr):
+                orig_pos[orig_ax] = old_pos[d] + (new_off[orig_ax] - old_off[orig_ax])
+                orig_bw[orig_ax] = old_bw[d]
+
+            # Preserve aspect-ratio locks when axis ordering is unchanged
+            aspect_locks = {}
+            if new_tr == old_tr:
+                for k, img_ax in self.pg_win.imgs.items():
+                    if img_ax.aspect_ui.lockAspect.isChecked():
+                        aspect_locks[k] = img_ax.aspect_ui.aspectRatio.text()
+
             ra = RegularDataArray(self.data_orig)
             if self._p_downsample is not None:
                 ra = _downsample_ra(ra, self._p_downsample)
@@ -341,15 +509,49 @@ class ImageTool(QtWidgets.QWidget):
                 axis, lo, hi, mode, floor = self._p_norm
                 ra = _normalize_ra(ra, int(axis), float(lo), float(hi),
                                    mode=str(mode), thresh_frac=float(floor))
-            if self._p_rotate is not None:
-                plane, angle = self._p_rotate
-                ra = _rotate_ra(ra, plane, angle)
+            if self._p_deriv is not None:
+                d = self._p_deriv
+                ra = _deriv2d_ra(ra, d['mode'], d['axes'], d['sigma'],
+                                 a0=d['a0'], weight=d['weight'], clip=d['clip'])
             if self._p_offset is not None:
                 ra = _offset_ra(ra, self._p_offset)
+
+            # Keep Axes tab's default rotation-center spinboxes synced to the
+            # pre-rotation (post-downsample, post-offset) coordinate frame.
+            self.tabs_widget.axes_tab.sync_rotate_center(ra)
+
+            if self._p_rotate is not None:
+                plane = self._p_rotate[0]
+                angle = self._p_rotate[1]
+                center = self._p_rotate[2] if len(self._p_rotate) > 2 else None
+                ra = _rotate_ra(ra, plane, angle, center=center)
             if self._p_transpose is not None:
                 ra = ra.transpose(self._p_transpose)
             self.data = ra
             self.reset()
+
+            self._applied_offset = list(self._p_offset) if self._p_offset is not None else None
+            self._applied_transpose = list(self._p_transpose) if self._p_transpose is not None else None
+
+            # Restore cursor binwidths & positions in the new display order
+            cursor = self.pg_win.cursor
+            for d, orig_ax in enumerate(new_tr):
+                cmin = float(self.data.coord_min[d])
+                cmax = float(self.data.coord_max[d])
+                span = max(0.0, cmax - cmin)
+                cursor._binwidth[d]._upper_lim = span
+                bw = min(max(0.0, orig_bw[orig_ax]), span)
+                pos = min(max(orig_pos[orig_ax], cmin), cmax)
+                cursor.set_binwidth(d, bw)
+                cursor.set_pos(d, pos)
+
+            # Restore aspect-ratio lock if axis order didn't change
+            for k, ratio_text in aspect_locks.items():
+                img_ax = self.pg_win.imgs.get(k)
+                if img_ax is not None:
+                    img_ax.aspect_ui.aspectRatio.setText(ratio_text)
+                    if not img_ax.aspect_ui.lockAspect.isChecked():
+                        img_ax.aspect_ui.lockAspect.setChecked(True)
         finally:
             self._recomputing = False
 
@@ -489,7 +691,7 @@ class ImageTool(QtWidgets.QWidget):
         mutate the live view.
 
         :return: class:`RegularDataArray` in DISPLAY axis order (i.e. after
-                 downsample -> normalize -> rotate -> offset -> transpose)
+                 downsample -> normalize -> derivative -> offset -> rotate -> transpose)
         """
         return RegularDataArray(self.data)
 
@@ -500,12 +702,19 @@ class ImageTool(QtWidgets.QWidget):
         original -> display permutation). Inactive steps are None. Recorded
         alongside the data by export_cube so a saved cube says how it was made.
         """
+        if self._p_rotate is None:
+            rot_info = None
+        elif len(self._p_rotate) == 3:
+            rot_info = [self._p_rotate[0], self._p_rotate[1], list(self._p_rotate[2])]
+        else:
+            rot_info = list(self._p_rotate)
         return {
-            'pipeline': 'original -> downsample -> normalize -> rotate -> offset -> transpose',
+            'pipeline': 'original -> downsample -> normalize -> derivative -> offset -> rotate -> transpose',
             'downsample': None if self._p_downsample is None else list(self._p_downsample),
             'normalize': None if self._p_norm is None else list(self._p_norm),
-            'rotate': None if self._p_rotate is None else list(self._p_rotate),
+            'derivative': None if self._p_deriv is None else dict(self._p_deriv),
             'offset': None if self._p_offset is None else list(self._p_offset),
+            'rotate': rot_info,
             'transpose': None if self._p_transpose is None else list(self._p_transpose),
             'orig_shape': list(self.data_orig.shape),
             'orig_dims': list(self.data_orig.dims),

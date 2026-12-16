@@ -23,6 +23,7 @@ class TabsWidget(QtWidgets.QWidget):
         self.tab3 = QtWidgets.QWidget()
         self.tab4 = QtWidgets.QWidget()
         self.tab5 = QtWidgets.QWidget()
+        self.tab6 = QtWidgets.QWidget()
         # [IEX] height is computed from the real content at the end of __init__
         # (see _fit_tab_height); the old hard-coded 200 px squashed the taller
         # tabs until their labels, spin boxes and buttons clipped.
@@ -66,9 +67,16 @@ class TabsWidget(QtWidgets.QWidget):
         self.tab5.setLayout(self.tab5.layout)
         self.tab5.layout.addWidget(self.normalize_tab.norm_group_box)
 
+        # [IEX] Add tab6 => 2D second derivative / curvature
+        self.tabs.addTab(self.tab6, "Derivative")
+        self.derivative_tab = DerivativeTab(self.data, parent=self)
+        self.tab6.layout = QtWidgets.QHBoxLayout()
+        self.tab6.setLayout(self.tab6.layout)
+        self.tab6.layout.addWidget(self.derivative_tab.deriv_group_box)
+
         # [IEX] Every tab scrolls rather than squashing its contents, and the
         # strip is sized to the tallest tab (within reason) so nothing clips.
-        for tab in (self.tab1, self.tab2, self.tab3, self.tab4, self.tab5):
+        for tab in (self.tab1, self.tab2, self.tab3, self.tab4, self.tab5, self.tab6):
             self._make_scrollable(tab)
         self._fit_tab_height()
 
@@ -210,12 +218,12 @@ class AxesTab(QtWidgets.QWidget):
     [IEX] Extended from the stock single "Transpose" button. All three controls
     operate in ORIGINAL axis order; the emitted requests are consumed by
     ImageTool, which re-applies the full transform pipeline
-    (original -> downsample -> normalize -> rotate -> offset -> transpose).
+    (original -> downsample -> normalize -> derivative -> offset -> rotate -> transpose).
     """
     # [IEX] transpose_request moved here from InfoTab (this is where it is emitted)
     transpose_request = QtCore.Signal(object)   # list: new axis order (permutation)
     offset_request = QtCore.Signal(object)      # list[float]: per-axis coord shift (original order)
-    rotate_request = QtCore.Signal(object)      # (plane_str, angle_deg) or None to clear
+    rotate_request = QtCore.Signal(object)      # (plane_str, angle_deg[, (c0, c1)]) or None to clear
 
     # plane name -> the two ORIGINAL axis indices spanning the rotation plane
     _PLANE_AXES = {'xy': (0, 1), 'xz': (0, 2), 'yz': (1, 2)}
@@ -285,6 +293,10 @@ class AxesTab(QtWidgets.QWidget):
         # --- [IEX] in-plane cube rotation ------------------------------------
         # Rotate the whole cube by `angle` degrees about the normal of the
         # chosen plane, resampling onto a regular grid (out-of-range -> 0).
+        # Pivot defaults to (0, 0) when 0 is within each axis's range (else
+        # that axis's midpoint), and can be overridden via the Center boxes.
+        self._rot_ref_ra = self.data
+        self._rotate_center_custom = False
         self.rotate_group_box = QtWidgets.QGroupBox("Rotate")
         self.rotate_layout = QtWidgets.QGridLayout()
         self.rotate_group_box.setLayout(self.rotate_layout)
@@ -300,17 +312,40 @@ class AxesTab(QtWidgets.QWidget):
         self.rotate_angle.setRange(-360.0, 360.0)
         self.rotate_angle.setSingleStep(1.0)
         self.rotate_angle.setValue(0.0)
+
+        self.rotate_c0_label = QtWidgets.QLabel("Center 1")
+        self.rotate_c0 = QtWidgets.QDoubleSpinBox()
+        self.rotate_c1_label = QtWidgets.QLabel("Center 2")
+        self.rotate_c1 = QtWidgets.QDoubleSpinBox()
+        for sb in (self.rotate_c0, self.rotate_c1):
+            sb.setDecimals(4)
+            sb.setRange(-1.0e9, 1.0e9)
+            sb.valueChanged.connect(self._rotate_center_edited)
+
         self.rotate_apply_button = QtWidgets.QPushButton('Apply Rotation')
         self.rotate_apply_button.clicked.connect(self.rotate_clicked)
+        self.rotate_center_reset_button = QtWidgets.QPushButton('Center 0')
+        self.rotate_center_reset_button.setToolTip(
+            'Reset rotation center to (0, 0), or the axis midpoint if 0 is outside the range')
+        self.rotate_center_reset_button.clicked.connect(self.rotate_center_reset)
         self.rotate_clear_button = QtWidgets.QPushButton('Clear')
         self.rotate_clear_button.clicked.connect(self.rotate_cleared)
+
         self.rotate_layout.addWidget(self.rotate_plane_label, 0, 0)
         self.rotate_layout.addWidget(self.rotate_plane_combo, 0, 1)
-        self.rotate_layout.addWidget(self.rotate_angle_label, 1, 0)
-        self.rotate_layout.addWidget(self.rotate_angle, 1, 1)
-        self.rotate_layout.addWidget(self.rotate_apply_button, 2, 0)
-        self.rotate_layout.addWidget(self.rotate_clear_button, 2, 1)
+        self.rotate_layout.addWidget(self.rotate_angle_label, 0, 2)
+        self.rotate_layout.addWidget(self.rotate_angle, 0, 3)
+        self.rotate_layout.addWidget(self.rotate_c0_label, 1, 0)
+        self.rotate_layout.addWidget(self.rotate_c0, 1, 1)
+        self.rotate_layout.addWidget(self.rotate_c1_label, 1, 2)
+        self.rotate_layout.addWidget(self.rotate_c1, 1, 3)
+        self.rotate_layout.addWidget(self.rotate_apply_button, 2, 0, 1, 2)
+        self.rotate_layout.addWidget(self.rotate_center_reset_button, 2, 2)
+        self.rotate_layout.addWidget(self.rotate_clear_button, 2, 3)
         self.axes_layout.addWidget(self.rotate_group_box)
+
+        self.rotate_plane_combo.currentTextChanged.connect(self._rotate_plane_changed)
+        self.sync_rotate_center(self.data, force=True)
 
         self.axes_layout.addStretch(0)
 
@@ -360,14 +395,62 @@ class AxesTab(QtWidgets.QWidget):
         self.offset_request.emit(offsets)
 
     # [IEX]
+    def _rotate_center_edited(self, _val=None):
+        self._rotate_center_custom = True
+
+    # [IEX]
+    def _rotate_plane_changed(self, _plane=None):
+        self._rotate_center_custom = False
+        self.sync_rotate_center(self._rot_ref_ra, force=True)
+
+    # [IEX]
+    def sync_rotate_center(self, ra, force=False):
+        """Update rotation-center labels, steps, and (unless user-edited) default
+        pivot values from the pre-rotation cube `ra` (original axis order)."""
+        self._rot_ref_ra = ra
+        plane = self.rotate_plane_combo.currentText()
+        if plane not in self._PLANE_AXES:
+            return
+        a0, a1 = self._PLANE_AXES[plane]
+        if a1 >= ra.ndim:
+            return
+        self.rotate_c0_label.setText(f"Ctr {plane[0]}")
+        self.rotate_c1_label.setText(f"Ctr {plane[1]}")
+        self.rotate_c0.setToolTip(f"Rotation center along {ra.dims[a0]} (data coordinates)")
+        self.rotate_c1.setToolTip(f"Rotation center along {ra.dims[a1]} (data coordinates)")
+        for sb, a in ((self.rotate_c0, a0), (self.rotate_c1, a1)):
+            step = abs(float(ra.delta[a])) if float(ra.delta[a]) else 1.0
+            sb.setSingleStep(step)
+            if force or not self._rotate_center_custom:
+                lo = float(ra.coord_min[a])
+                hi = float(ra.coord_max[a])
+                if hi < lo:
+                    lo, hi = hi, lo
+                default_c = 0.0 if lo <= 0.0 <= hi else 0.5 * (lo + hi)
+                sb.blockSignals(True)
+                sb.setValue(default_c)
+                sb.blockSignals(False)
+
+    # [IEX]
+    def rotate_center_reset(self):
+        self._rotate_center_custom = False
+        self.sync_rotate_center(self._rot_ref_ra, force=True)
+
+    # [IEX]
     def rotate_clicked(self):
         plane = self.rotate_plane_combo.currentText()
         angle = float(self.rotate_angle.value())
-        self.rotate_request.emit((plane, angle))
+        if self._rotate_center_custom:
+            center = (float(self.rotate_c0.value()), float(self.rotate_c1.value()))
+            self.rotate_request.emit((plane, angle, center))
+        else:
+            self.rotate_request.emit((plane, angle))
 
     # [IEX]
     def rotate_cleared(self):
         self.rotate_angle.setValue(0.0)
+        self._rotate_center_custom = False
+        self.sync_rotate_center(self._rot_ref_ra, force=True)
         self.rotate_request.emit(None)
 
 class BinTab(QtWidgets.QWidget):
@@ -551,6 +634,104 @@ class NormalizeTab(QtWidgets.QWidget):
             float(self.norm_floor.value()),
         )
         self.normalize_request.emit(payload)
+
+
+class DerivativeTab(QtWidgets.QWidget):
+    """
+    [IEX] Whole-cube 2D second derivative / 2D curvature tab.
+
+    The user picks two axes (the "plane") and the transform is applied to every
+    plane-slice of the cube, in ORIGINAL axis order:
+        - '2nd derivative' : -(w * d2f/dx2 + d2f/dy2)  (2D Laplacian, peaks > 0)
+        - 'Curvature'      : -C(x, y), the 2D curvature of Zhang et al.,
+                             Rev. Sci. Instrum. 82, 043712 (2011)
+    x = axis 1, y = axis 2. Derivatives are taken in pixel units after an
+    optional Gaussian pre-smoothing (sigma in pixels per axis). `w` weights
+    axis 1 relative to axis 2. `a0` is the curvature regularization constant:
+    large a0 -> tends to the 2nd derivative, small a0 -> sharper but noisier
+    (useful range ~0.001 - 10). Mode 'Off' clears the transform.
+    """
+    # [IEX] payload: dict(mode, axes, sigma, a0, weight, clip) or None
+    derivative_request = QtCore.Signal(object)
+
+    MODES = [('Off', None), ('2nd derivative', 'd2'), ('Curvature', 'curv')]
+
+    def __init__(self, data: RegularDataArray, parent=None):
+        super().__init__(parent)
+        self.data = data
+
+        self.deriv_group_box = QtWidgets.QGroupBox("2D 2nd derivative / curvature (whole cube)")
+        grid = QtWidgets.QGridLayout()
+        self.deriv_group_box.setLayout(grid)
+
+        grid.addWidget(QtWidgets.QLabel("Mode"), 0, 0)
+        self.deriv_mode = QtWidgets.QComboBox()
+        self.deriv_mode.addItems([m[0] for m in self.MODES])
+        grid.addWidget(self.deriv_mode, 0, 1)
+
+        self.deriv_clip = QtWidgets.QCheckBox("Clip < 0")
+        self.deriv_clip.setChecked(True)
+        self.deriv_clip.setToolTip("Set negative values to 0 (keep only peaks)")
+        grid.addWidget(self.deriv_clip, 0, 2, 1, 2)
+
+        grid.addWidget(QtWidgets.QLabel("Axis 1 (x)"), 1, 0)
+        self.deriv_ax1 = QtWidgets.QComboBox()
+        grid.addWidget(self.deriv_ax1, 1, 1)
+        grid.addWidget(QtWidgets.QLabel("Axis 2 (y)"), 1, 2)
+        self.deriv_ax2 = QtWidgets.QComboBox()
+        grid.addWidget(self.deriv_ax2, 1, 3)
+        for i in range(data.ndim):
+            self.deriv_ax1.addItem(str(data.dims[i]))
+            self.deriv_ax2.addItem(str(data.dims[i]))
+        if data.ndim > 1:
+            self.deriv_ax2.setCurrentIndex(1)
+
+        def _dsb(lo, hi, val, dec, step, tip):
+            sb = QtWidgets.QDoubleSpinBox()
+            sb.setDecimals(dec)
+            sb.setRange(lo, hi)
+            sb.setSingleStep(step)
+            sb.setValue(val)
+            sb.setToolTip(tip)
+            return sb
+
+        grid.addWidget(QtWidgets.QLabel("Smooth 1 (px)"), 2, 0)
+        self.deriv_sig1 = _dsb(0.0, 50.0, 1.0, 1, 0.5, "Gaussian sigma along axis 1, in pixels (0 = none)")
+        grid.addWidget(self.deriv_sig1, 2, 1)
+        grid.addWidget(QtWidgets.QLabel("Smooth 2 (px)"), 2, 2)
+        self.deriv_sig2 = _dsb(0.0, 50.0, 1.0, 1, 0.5, "Gaussian sigma along axis 2, in pixels (0 = none)")
+        grid.addWidget(self.deriv_sig2, 2, 3)
+
+        grid.addWidget(QtWidgets.QLabel("a0 (curv.)"), 3, 0)
+        self.deriv_a0 = _dsb(1e-4, 1000.0, 1.0, 4, 0.1,
+                             "Curvature regularization: large -> 2nd derivative, small -> sharper/noisier")
+        grid.addWidget(self.deriv_a0, 3, 1)
+        grid.addWidget(QtWidgets.QLabel("Weight 1:2"), 3, 2)
+        self.deriv_weight = _dsb(1e-4, 1e4, 1.0, 4, 0.1,
+                                 "Relative weight of axis-1 derivatives vs axis-2 (pixel units)")
+        grid.addWidget(self.deriv_weight, 3, 3)
+
+        self.deriv_apply_button = QtWidgets.QPushButton("Apply")
+        self.deriv_apply_button.clicked.connect(self.derivative_clicked)
+        grid.addWidget(self.deriv_apply_button, 4, 0, 1, 4)
+
+        if data.ndim < 2:
+            self.deriv_group_box.setEnabled(False)
+
+    def derivative_clicked(self):
+        mode = self.MODES[self.deriv_mode.currentIndex()][1]
+        if mode is None:
+            self.derivative_request.emit(None)
+            return
+        payload = {
+            'mode': mode,
+            'axes': [int(self.deriv_ax1.currentIndex()), int(self.deriv_ax2.currentIndex())],
+            'sigma': [float(self.deriv_sig1.value()), float(self.deriv_sig2.value())],
+            'a0': float(self.deriv_a0.value()),
+            'weight': float(self.deriv_weight.value()),
+            'clip': bool(self.deriv_clip.isChecked()),
+        }
+        self.derivative_request.emit(payload)
 
 
 class ColorsTab(QtWidgets.QWidget):
