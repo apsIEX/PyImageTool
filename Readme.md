@@ -66,6 +66,8 @@ Cursor positions, binwidths, and aspect-ratio locks are preserved across transfo
   - **Save cube (.npz)**: exports the full processed cube, its coordinate scales (`axis0`..`axisN-1`), `dims`, and a JSON record of the active transforms.
 - **Colors**
   - Built-in perceptually uniform, scientific, and Igor colormaps, with a **Reverse?** toggle and live **Gamma** slider/spinbox (`gamma = 10^(slider/20)`).
+  - **Interactive Colorbar + Histogram** sidebar (`pyqtgraph.HistogramLUTWidget`): drag the min/max handles directly on the intensity histogram to adjust contrast across all image panels, or toggle visibility via **Colorbar + Hist**.
+  - **Color Scale** controls: switch between `Auto (slice)`, `Auto (cube)`, and `Locked` levels (`tool.set_level_mode(...)`, `tool.set_levels(vmin, vmax)`), or apply quick presets (`Full`, `1-99%`, `0.5-99.5%`, `Sym 0`).
 - **Axes**
   - **Axis order / Transpose**: inline dropdown listing every axis permutation (applied live) plus the modal **Transpose** matrix dialog (`tool.set_transpose(...)`).
   - **Offsets**: non-destructive additive coordinate shift per axis (`tool.set_offset(...)`). Applied *before* rotation so shifting $\Gamma$ to `(0, 0)` rotates about `(0, 0)`.

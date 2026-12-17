@@ -276,10 +276,29 @@ class ImageTool(QtWidgets.QWidget):
         self.pg_widget.setLayout(QtWidgets.QVBoxLayout())
         self.pg_win = PGImageTool(self.data, layout=layout)  # the pyqtgraph graphicslayout
         self.pg_widget.layout().addWidget(self.pg_win)
+        # [IEX] Interactive colorbar + intensity histogram (controls color
+        # levels across all image panels via draggable handles).
+        self.hist_lut = pg.HistogramLUTWidget()
+        self.hist_lut.setMinimumWidth(110)
+        self.hist_lut.setMaximumWidth(155)
+        self._level_mode = 'slice'      # 'slice' | 'cube' | 'locked'
+        self._updating_hist = False     # re-entrancy guard for hist_lut signals
+
+        self._plot_container = QtWidgets.QWidget()
+        self._plot_layout = QtWidgets.QHBoxLayout(self._plot_container)
+        self._plot_layout.setContentsMargins(0, 0, 0, 0)
+        self._plot_layout.setSpacing(2)
+        self._plot_layout.addWidget(self.pg_win, stretch=1)
+        self._plot_layout.addWidget(self.hist_lut)
+        if not self.pg_win.imgs:
+            self.hist_lut.setVisible(False)
+            self.tabs_widget.colors_tab.colorbar_checkbox.setChecked(False)
+            self.tabs_widget.colors_tab.levels_group_box.setEnabled(False)
+
         # Build the layout
         self.setLayout(QtWidgets.QVBoxLayout())
         self.layout().addWidget(self.tabs_widget)
-        self.layout().addWidget(self.pg_win)
+        self.layout().addWidget(self._plot_container, stretch=1)
         # Create status bar
         self.status_bar = QtWidgets.QStatusBar(self)
         self.status_bar.showMessage("Initialized")
@@ -292,6 +311,16 @@ class ImageTool(QtWidgets.QWidget):
         self.tabs_widget.colors_tab.cmap_combobox.currentTextChanged.connect(self.set_all_cmaps_name)#here
         self.tabs_widget.colors_tab.gamma_slider.valueChanged.connect(self.set_all_gamma_spinbox_slot)
         self.tabs_widget.colors_tab.gamma_spinbox.valueChanged.connect(self.set_all_gamma_slider_slot)
+        # [IEX] Colors tab colorbar/histogram & level controls
+        self.tabs_widget.colors_tab.colorbar_visible_request.connect(self.set_colorbar_visible)
+        self.tabs_widget.colors_tab.level_mode_request.connect(self.set_level_mode)
+        self.tabs_widget.colors_tab.level_preset_request.connect(self.apply_level_preset)
+        self.hist_lut.sigLevelsChanged.connect(self._on_hist_levels_changed)
+        main_img = self._main_image_slice()
+        if main_img is not None:
+            main_img.img.sigImageChanged.connect(self._on_main_image_changed)
+            self._sync_hist_gradient()
+            self._update_histogram(auto_range=True)
 
         # ---------------------------------------------------------------
         # [IEX] merged supertools state + wiring
@@ -394,6 +423,11 @@ class ImageTool(QtWidgets.QWidget):
         # pg_win.reset() rebuilds the BinningLine cursors, so re-apply the
         # master bin-guide state to the fresh lines.
         self._apply_bin_guides()
+        # Keep the colorbar histogram synced to the updated cube/slice.
+        if self._level_mode == 'cube':
+            lo, hi = self._data_range(self.data.values)
+            self.pg_win.set_all_levels((lo, hi))
+        self._update_histogram(auto_range=True)
 
     # ===================================================================
     # [IEX] merged supertools: transform handlers + recompute pipeline
@@ -609,6 +643,7 @@ class ImageTool(QtWidgets.QWidget):
     def set_all_cmaps(self):
         print('ImageTool.set_all_cmaps: ',self.vars['cmap_name'],self.vars['cmap_reverse'],self.vars['cmap_gamma'])
         self.pg_win.load_ct(self.vars['cmap_name'],self.vars['cmap_reverse'],self.vars['cmap_gamma'])
+        self._sync_hist_gradient()
 
     def set_all_gamma_spinbox_slot(self, spinbox_value):
         self.tabs_widget.colors_tab.gamma_spinbox.blockSignals(True)
@@ -616,6 +651,7 @@ class ImageTool(QtWidgets.QWidget):
         self.tabs_widget.colors_tab.gamma_spinbox.blockSignals(False)
         self.vars['cmap_gamma'] = 10**(spinbox_value/20)
         self.pg_win.load_ct(self.vars['cmap_name'],self.vars['cmap_reverse'],self.vars['cmap_gamma'])
+        self._sync_hist_gradient()
 
     def set_all_gamma_slider_slot(self,slider_value):
         self.tabs_widget.colors_tab.gamma_slider.blockSignals(True)
@@ -625,6 +661,180 @@ class ImageTool(QtWidgets.QWidget):
         self.tabs_widget.colors_tab.gamma_slider.blockSignals(False)
         self.vars['cmap_gamma'] =  self.tabs_widget.colors_tab.gamma_spinbox.value()
         self.pg_win.load_ct(self.vars['cmap_name'],self.vars['cmap_reverse'],self.vars['cmap_gamma'])
+        self._sync_hist_gradient()
+
+    # ------------------------------------------------------------------
+    # [IEX] Interactive colorbar + intensity histogram
+    # ------------------------------------------------------------------
+    def _main_image_slice(self):
+        if 'xy' in self.pg_win.imgs:
+            return self.pg_win.imgs['xy']
+        return next(iter(self.pg_win.imgs.values()), None)
+
+    @staticmethod
+    def _finite_sample(arr, max_samples=200000):
+        a = np.asarray(arr, float).ravel()
+        if a.size > max_samples:
+            step = max(1, a.size // max_samples)
+            a = a[::step]
+        return a[np.isfinite(a)]
+
+    def _data_range(self, arr, pct=None):
+        fin = self._finite_sample(arr)
+        if fin.size == 0:
+            return 0.0, 1.0
+        if pct is None:
+            lo, hi = float(fin.min()), float(fin.max())
+        else:
+            lo, hi = (float(x) for x in np.percentile(fin, pct))
+        if not np.isfinite(lo) or not np.isfinite(hi):
+            return 0.0, 1.0
+        if lo == hi:
+            hi = lo + (abs(lo) * 0.1 if lo != 0 else 1.0)
+        return lo, hi
+
+    def _sync_hist_gradient(self):
+        """Mirror the active CMap LUT (including reverse + gamma) onto the
+        HistogramLUTWidget gradient bar."""
+        if not self.pg_win.imgs or self.pg_win.ct is None or len(self.pg_win.ct) < 2:
+            return
+        lut = np.asarray(self.pg_win.ct, dtype=np.uint8)
+        n = len(lut)
+        idx = np.linspace(0, n - 1, 32).round().astype(int)
+        cm = pg.ColorMap(idx / float(n - 1), lut[idx])
+        grad = self.hist_lut.gradient
+        grad.blockSignals(True)
+        try:
+            grad.setColorMap(cm)
+            grad.showTicks(False)
+        finally:
+            grad.blockSignals(False)
+
+    def _update_histogram(self, auto_range=False):
+        """Recompute the intensity histogram curve and sync region handles."""
+        main_img = self._main_image_slice()
+        if main_img is None:
+            return
+        src = (self.data.values if self._level_mode == 'cube'
+               else main_img.data.values)
+        fin = self._finite_sample(src)
+        if fin.size == 0:
+            return
+        dmin, dmax = float(fin.min()), float(fin.max())
+        if dmin == dmax:
+            span = abs(dmin) * 0.1 if dmin != 0 else 1.0
+            counts = np.array([float(fin.size), float(fin.size)])
+            centers = np.array([dmin, dmin + span])
+        else:
+            counts, edges = np.histogram(fin, bins=200, range=(dmin, dmax))
+            centers = 0.5 * (edges[:-1] + edges[1:])
+
+        self.hist_lut.plot.setData(centers, counts.astype(float))
+
+        if self._level_mode == 'locked' and self.pg_win.locked_levels is not None:
+            lo, hi = self.pg_win.locked_levels
+        elif self._level_mode == 'cube':
+            lo, hi = (self.pg_win.locked_levels if self.pg_win.locked_levels is not None
+                      else (dmin, dmax if dmax > dmin else dmin + 1.0))
+        else:
+            lvls = main_img.img.levels
+            if lvls is not None and len(lvls) == 2 and np.all(np.isfinite(lvls)):
+                lo, hi = float(lvls[0]), float(lvls[1])
+            else:
+                lo, hi = dmin, (dmax if dmax > dmin else dmin + 1.0)
+
+        self._updating_hist = True
+        try:
+            self.hist_lut.setLevels(lo, hi)
+        finally:
+            self._updating_hist = False
+
+        if auto_range:
+            rmin = min(dmin, lo)
+            rmax = max(dmax, hi)
+            if rmin == rmax:
+                rmax = rmin + 1.0
+            self.hist_lut.setHistogramRange(rmin, rmax, padding=0.05)
+
+    def _on_main_image_changed(self):
+        if self._level_mode != 'cube':
+            self._update_histogram(auto_range=(self._level_mode == 'slice'))
+
+    def _on_hist_levels_changed(self, _hist=None):
+        if self._updating_hist:
+            return
+        lo, hi = self.hist_lut.getLevels()
+        self._level_mode = 'locked'
+        self.tabs_widget.colors_tab.set_level_mode_ui('locked')
+        self.pg_win.set_all_levels((lo, hi))
+
+    def set_colorbar_visible(self, visible):
+        """Show or hide the interactive colorbar + histogram sidebar."""
+        on = bool(visible) and bool(self.pg_win.imgs)
+        self.hist_lut.setVisible(on)
+        cb = self.tabs_widget.colors_tab.colorbar_checkbox
+        if cb.isChecked() != on:
+            cb.blockSignals(True)
+            cb.setChecked(on)
+            cb.blockSignals(False)
+
+    def set_levels(self, vmin, vmax):
+        """Lock all image panels to `(vmin, vmax)` and update the colorbar handles."""
+        lo, hi = float(vmin), float(vmax)
+        if hi < lo:
+            lo, hi = hi, lo
+        if lo == hi:
+            hi = lo + 1.0
+        self._level_mode = 'locked'
+        self.tabs_widget.colors_tab.set_level_mode_ui('locked')
+        self.pg_win.set_all_levels((lo, hi))
+        self._updating_hist = True
+        try:
+            self.hist_lut.setLevels(lo, hi)
+        finally:
+            self._updating_hist = False
+
+    def set_level_mode(self, mode):
+        """Switch color level scaling mode: `'slice'`, `'cube'`, or `'locked'`."""
+        if mode not in ('slice', 'cube', 'locked'):
+            raise ValueError(f"Unknown level mode {mode!r}; expected 'slice', 'cube', or 'locked'")
+        self._level_mode = mode
+        self.tabs_widget.colors_tab.set_level_mode_ui(mode)
+        if mode == 'slice':
+            self.pg_win.set_all_levels(None)
+            self._update_histogram(auto_range=True)
+        elif mode == 'cube':
+            lo, hi = self._data_range(self.data.values)
+            self.pg_win.set_all_levels((lo, hi))
+            self._update_histogram(auto_range=True)
+        elif mode == 'locked':
+            lo, hi = self.hist_lut.getLevels()
+            self.pg_win.set_all_levels((lo, hi))
+
+    def apply_level_preset(self, preset):
+        """Apply a quick contrast preset (`'auto'`, `'p1_99'`, `'p05_995'`, `'sym0'`)
+        and lock all panels to those levels."""
+        main_img = self._main_image_slice()
+        if main_img is None:
+            return
+        src = (self.data.values if self._level_mode == 'cube'
+               else main_img.data.values)
+        if preset == 'auto':
+            lo, hi = self._data_range(src)
+        elif preset == 'p1_99':
+            lo, hi = self._data_range(src, pct=(1.0, 99.0))
+        elif preset == 'p05_995':
+            lo, hi = self._data_range(src, pct=(0.5, 99.5))
+        elif preset == 'sym0':
+            lo0, hi0 = self._data_range(src, pct=(1.0, 99.0))
+            v = max(abs(lo0), abs(hi0))
+            if v == 0.0:
+                v = 1.0
+            lo, hi = -v, v
+        else:
+            raise ValueError(f"Unknown level preset {preset!r}")
+        self.set_levels(lo, hi)
+        self._update_histogram(auto_range=True)
 
     def transpose_data(self, tr):
         # [IEX] back-compat shim: route through the merged transform pipeline so

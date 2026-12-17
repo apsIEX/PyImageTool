@@ -736,49 +736,31 @@ class DerivativeTab(QtWidgets.QWidget):
 
 class ColorsTab(QtWidgets.QWidget):
     """ """
+    # [IEX] interactive colorbar/histogram + level-scale controls
+    colorbar_visible_request = QtCore.Signal(bool)
+    level_mode_request = QtCore.Signal(str)          # 'slice', 'cube', 'locked'
+    level_preset_request = QtCore.Signal(str)        # 'auto', 'p1_99', 'p05_995', 'sym0'
+
+    LEVEL_MODES = [
+        ('Auto (slice)', 'slice'),
+        ('Auto (cube)', 'cube'),
+        ('Locked', 'locked'),
+    ]
 
     def __init__(self, parent=None):
         super().__init__(parent)
 
         #main layout
         self.colors_layout = QtWidgets.QHBoxLayout()
-        
-        #gamma layout and widget
-        self.gamma_value_layout = QtWidgets.QHBoxLayout()
-        self.gamma_label = QtWidgets.QLabel('Gamma')
-        # value
-        self.gamma_value_layout.addWidget(self.gamma_label)
-        # spinbox
-        self.gamma_spinbox = QtWidgets.QDoubleSpinBox()
-        self.gamma_spinbox.setMinimumSize(50, 0)
-        self.gamma_spinbox.setRange(10**-2, 10**2)
-        self.gamma_spinbox.setValue(1)
-        self.gamma_spinbox.setSingleStep(0.1)
-        self.gamma_value_layout.addWidget(self.gamma_spinbox)
-        #slider
-        self.gamma_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-        self.gamma_slider.setTickPosition(QtWidgets.QSlider.TicksBelow)
-        gamma_min = -20
-        gamma_max = 20
-        gamma_step = 1
-        self.gamma_slider.setMinimum(gamma_min)
-        self.gamma_slider.setMaximum(gamma_max)
-        self.gamma_slider.setValue(0)
-        self.gamma_value_layout.addWidget(self.gamma_slider)
 
-        #cmap widgets
-        self.cmap_menu_layout = QtWidgets.QVBoxLayout()   
-        self.reverse_cmap_layout = QtWidgets.QHBoxLayout()
-        #cmap label and reverse     
-        self.cmap_label = QtWidgets.QLabel('Colormaps')
-        self.reverse_cmap_label = QtWidgets.QLabel('Reverse?')
-        self.reverse_cmap_checkbox = QtWidgets.QCheckBox()
-        self.reverse_cmap = False
-        self.reverse_cmap_checkbox.setChecked(self.reverse_cmap)     
-        self.reverse_cmap_layout.addWidget(self.cmap_label)
-        self.reverse_cmap_layout.addWidget(self.reverse_cmap_label)
-        self.reverse_cmap_layout.addWidget(self.reverse_cmap_checkbox)
-        #cmap select 
+        # [IEX] Stack Colormap + Gamma inside a compact 2-row group box so the
+        # Colors tab stays well within the window width alongside Color Scale.
+        self.cmap_group_box = QtWidgets.QGroupBox("Colormap")
+        cgrid = QtWidgets.QGridLayout()
+        self.cmap_group_box.setLayout(cgrid)
+
+        #cmap label, combobox, and reverse
+        self.cmap_label = QtWidgets.QLabel('Colormap')
         self.cmap_combobox = QtWidgets.QComboBox()
         self.cmap_combobox.setMinimumSize(150, 0)
         self.cmap_combobox.setInsertPolicy(QtWidgets.QComboBox.InsertAlphabetically)
@@ -786,14 +768,96 @@ class ColorsTab(QtWidgets.QWidget):
             self.cmap_combobox.addItem(CMap().load_icon(cmap), cmap)
         self.cmap_combobox.setIconSize(QtCore.QSize(64, 12))
         self.cmap_combobox.setCurrentText(default_cmap)
-        #action set_all_cmaps is defined in ImageTool
-        #putting it all together
-        self.cmap_menu_layout.addLayout(self.reverse_cmap_layout)
-        self.cmap_menu_layout.addWidget(self.cmap_combobox)
+
+        self.reverse_cmap_label = QtWidgets.QLabel('Reverse?')
+        self.reverse_cmap_checkbox = QtWidgets.QCheckBox()
+        self.reverse_cmap = False
+        self.reverse_cmap_checkbox.setChecked(self.reverse_cmap)
+
+        #gamma widgets
+        self.gamma_label = QtWidgets.QLabel('Gamma')
+        self.gamma_spinbox = QtWidgets.QDoubleSpinBox()
+        self.gamma_spinbox.setMinimumSize(50, 0)
+        self.gamma_spinbox.setRange(10**-2, 10**2)
+        self.gamma_spinbox.setValue(1)
+        self.gamma_spinbox.setSingleStep(0.1)
+        self.gamma_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.gamma_slider.setTickPosition(QtWidgets.QSlider.TicksBelow)
+        gamma_min = -20
+        gamma_max = 20
+        self.gamma_slider.setMinimum(gamma_min)
+        self.gamma_slider.setMaximum(gamma_max)
+        self.gamma_slider.setValue(0)
+        self.gamma_slider.setMinimumWidth(100)
+
+        cgrid.addWidget(self.cmap_label, 0, 0)
+        cgrid.addWidget(self.cmap_combobox, 0, 1, 1, 2)
+        cgrid.addWidget(self.reverse_cmap_label, 0, 3)
+        cgrid.addWidget(self.reverse_cmap_checkbox, 0, 4)
+        cgrid.addWidget(self.gamma_label, 1, 0)
+        cgrid.addWidget(self.gamma_spinbox, 1, 1)
+        cgrid.addWidget(self.gamma_slider, 1, 2, 1, 3)
+
+        # --- [IEX] interactive colorbar/histogram & level presets -----------
+        self.levels_group_box = QtWidgets.QGroupBox("Color Scale")
+        lgrid = QtWidgets.QGridLayout()
+        self.levels_group_box.setLayout(lgrid)
+
+        lgrid.addWidget(QtWidgets.QLabel("Levels"), 0, 0)
+        self.level_mode_combo = QtWidgets.QComboBox()
+        for lbl, _key in self.LEVEL_MODES:
+            self.level_mode_combo.addItem(lbl)
+        self.level_mode_combo.setToolTip(
+            "Auto (slice): rescale each slice as cursors move\n"
+            "Auto (cube): lock all panels to the whole cube's range\n"
+            "Locked: keep the colorbar histogram handles fixed")
+        self.level_mode_combo.currentIndexChanged.connect(self._level_mode_changed)
+        lgrid.addWidget(self.level_mode_combo, 0, 1)
+
+        self.colorbar_checkbox = QtWidgets.QCheckBox("Colorbar + Hist")
+        self.colorbar_checkbox.setChecked(True)
+        self.colorbar_checkbox.setToolTip("Show/hide the interactive colorbar and intensity histogram")
+        self.colorbar_checkbox.toggled.connect(self.colorbar_visible_request)
+        lgrid.addWidget(self.colorbar_checkbox, 0, 2, 1, 2)
+
+        self.levels_auto_button = QtWidgets.QPushButton("Full")
+        self.levels_auto_button.setToolTip("Set levels to the full min-max range")
+        self.levels_auto_button.clicked.connect(lambda: self.level_preset_request.emit('auto'))
+        lgrid.addWidget(self.levels_auto_button, 1, 0)
+
+        self.levels_p1_99_button = QtWidgets.QPushButton("1-99%")
+        self.levels_p1_99_button.setToolTip("Clip color levels to the 1st-99th percentile")
+        self.levels_p1_99_button.clicked.connect(lambda: self.level_preset_request.emit('p1_99'))
+        lgrid.addWidget(self.levels_p1_99_button, 1, 1)
+
+        self.levels_p05_995_button = QtWidgets.QPushButton("0.5-99.5%")
+        self.levels_p05_995_button.setToolTip("Clip color levels to the 0.5-99.5th percentile")
+        self.levels_p05_995_button.clicked.connect(lambda: self.level_preset_request.emit('p05_995'))
+        lgrid.addWidget(self.levels_p05_995_button, 1, 2)
+
+        self.levels_sym_button = QtWidgets.QPushButton("Sym 0")
+        self.levels_sym_button.setToolTip("Center color levels symmetrically around 0 ([-v, +v])")
+        self.levels_sym_button.clicked.connect(lambda: self.level_preset_request.emit('sym0'))
+        lgrid.addWidget(self.levels_sym_button, 1, 3)
 
         #add widgets to main
-        self.colors_layout.addLayout(self.gamma_value_layout)
-        self.colors_layout.addLayout(self.cmap_menu_layout)
+        self.colors_layout.addWidget(self.cmap_group_box)
+        self.colors_layout.addWidget(self.levels_group_box)
+        self.colors_layout.addStretch(1)
+
+    def _level_mode_changed(self, idx):
+        if 0 <= idx < len(self.LEVEL_MODES):
+            self.level_mode_request.emit(self.LEVEL_MODES[idx][1])
+
+    def set_level_mode_ui(self, mode):
+        """Sync the Levels combo without re-emitting level_mode_request."""
+        for idx, (_lbl, key) in enumerate(self.LEVEL_MODES):
+            if key == mode:
+                if self.level_mode_combo.currentIndex() != idx:
+                    self.level_mode_combo.blockSignals(True)
+                    self.level_mode_combo.setCurrentIndex(idx)
+                    self.level_mode_combo.blockSignals(False)
+                break
 
     #methods
     def gamma_spinbox_slot(self, slider_value):

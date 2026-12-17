@@ -53,6 +53,7 @@ class PGImageTool(pg.GraphicsLayoutWidget):
         self.ct_name: str = default_cmap
         self.ct_reverse = False
         self.ct_gamma = 1
+        self.locked_levels = None  # [IEX] (vmin, vmax) applied to all images when set
 
         # Properties for tracking the mouse
         self.mouse_pos: pg.Qt.QtCore.QPointF = pg.Qt.QtCore.QPointF(0, 0)
@@ -88,14 +89,16 @@ class PGImageTool(pg.GraphicsLayoutWidget):
             else:
                 plot_item.setData(linedata, self.data.axes[i])
         # Update the image plots
+        lvl_kw = ({'autoLevels': False, 'levels': self.locked_levels}
+                  if self.locked_levels is not None else {})
         for key, img_ax in self.imgs.items():
             i, j = self.coord_to_index[key]
             sl = [slice(None) if x == i or x == j else 0 for x in range(self.data.ndim)]
             selector = tuple(sl)
             if j > i:
-                img_ax.set_data(self.data.isel(*selector).squeeze())
+                img_ax.set_data(self.data.isel(*selector).squeeze(), **lvl_kw)
             else:
-                img_ax.set_data(self.data.isel(*selector).squeeze().T)
+                img_ax.set_data(self.data.isel(*selector).squeeze().T, **lvl_kw)
             if img_ax.aspect_ui.lockAspect.isChecked():
                 img_ax.aspect_ui.lockAspect.click()
             img_ax.vb.setXRange(self.data.coord_min[i], self.data.coord_max[i])
@@ -292,10 +295,31 @@ class PGImageTool(pg.GraphicsLayoutWidget):
         """Template function for creating image update callback functions.
         i is the row axis, j is the col axis corresponding to the image. xy is 0, 1 and zy is 2, 1"""
         x = self.cursor.get_cut((i, j)).squeeze()
+        lvl_kw = ({'autoLevels': False, 'levels': self.locked_levels}
+                  if self.locked_levels is not None else {})
         if j > i:
-            img.set_data(x, calc_tr=False)
+            img.set_data(x, calc_tr=False, **lvl_kw)
         else:
-            img.set_data(x.T, calc_tr=False)
+            img.set_data(x.T, calc_tr=False, **lvl_kw)
+
+    def set_all_levels(self, levels):
+        """[IEX] Lock all image panels to `(vmin, vmax)`, or pass `None` to
+        return to per-slice auto-leveling."""
+        if levels is None:
+            self.locked_levels = None
+            for img_ax in self.imgs.values():
+                arr = np.asarray(img_ax.data.values, float)
+                fin = arr[np.isfinite(arr)]
+                if fin.size:
+                    lo, hi = float(fin.min()), float(fin.max())
+                    if lo == hi:
+                        hi = lo + 1.0
+                    img_ax.img.setLevels((lo, hi))
+        else:
+            lo, hi = float(levels[0]), float(levels[1])
+            self.locked_levels = (lo, hi)
+            for img_ax in self.imgs.values():
+                img_ax.img.setLevels((lo, hi))
 
     def update_line(self, index: int, lineplot: pg.PlotDataItem, orientation: str, _=None):
         """Template function for creating callbacks which update every PlotDataItem according to current cursor
