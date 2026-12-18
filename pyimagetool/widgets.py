@@ -159,6 +159,8 @@ class InfoTab(QtWidgets.QWidget):
     export_cube_request = QtCore.Signal()
     # [IEX] user asked to open a slice in an interactive Matplotlib window
     mpl_slice_request = QtCore.Signal(str)
+    # [IEX] user asked to open the current 3D cube in CubeSlicer
+    cubeslicer_request = QtCore.Signal()
 
     def __init__(self, data: RegularDataArray, parent=None):
         super().__init__(parent)
@@ -220,7 +222,20 @@ class InfoTab(QtWidgets.QWidget):
         self.mpl_slice_button.clicked.connect(self._mpl_slice_clicked)
         self.export_layout.addWidget(self.mpl_slice_combo, 1, 0)
         self.export_layout.addWidget(self.mpl_slice_button, 1, 1)
-        self.export_layout.setRowStretch(2, 1)
+
+        self.cubeslicer_button = QtWidgets.QPushButton("Open in CubeSlicer")
+        if data.ndim == 3:
+            self.cubeslicer_button.setToolTip(
+                "Open the current processed 3D cube in CubeSlicer for arbitrary "
+                "path slicing")
+            self.cubeslicer_button.setEnabled(True)
+        else:
+            self.cubeslicer_button.setToolTip(
+                "CubeSlicer requires 3D data (this cube is %dD)" % data.ndim)
+            self.cubeslicer_button.setEnabled(False)
+        self.cubeslicer_button.clicked.connect(self.cubeslicer_request)
+        self.export_layout.addWidget(self.cubeslicer_button, 2, 0, 1, 2)
+        self.export_layout.setRowStretch(3, 1)
 
     def set_mpl_slices(self, slice_keys):
         """Populate the slice selector with available 2D image keys (e.g. xy, xz, zy)."""

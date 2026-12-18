@@ -278,6 +278,10 @@ class IT_container:
         """
         return self.obj(IT_num).plot_in_notebook(plot=plot, **kwargs)
 
+    def cubeslicer(self, IT_num):
+        """[IEX] Open an ImageTool window's current 3D cube in CubeSlicer."""
+        return self.obj(IT_num).open_cubeslicer()
+
     def synch(self,*tool_nums,**kwargs):
         """
         synchs the cursors for several tools based on tool_nums specified.

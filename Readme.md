@@ -65,6 +65,7 @@ Cursor positions, binwidths, and aspect-ratio locks are preserved across transfo
   - Cursor index and coordinate spinboxes for every displayed axis.
   - **Save cube (.npz)**: exports the full processed cube, its coordinate scales (`axis0`..`axisN-1`), `dims`, and a JSON record of the active transforms.
   - **Open in Matplotlib**: pick any displayed 2D slice (`xy`, `xz`, `zy`, `zt`) and launch an interactive Matplotlib window (`MplSliceWindow`) with matching colormap/gamma, color levels, coordinate axes, aspect lock, colorbar, and toolbar (`tool.open_matplotlib(...)` / `tools.matplotlib(0, 'xy')`). Also available via right-click → **Open in Matplotlib** on any image panel.
+  - **Open in CubeSlicer**: launch a `CubeSlicer` window on the current processed 3D cube (`tool.open_cubeslicer()` / `tools.cubeslicer(0)`) to draw arbitrary poly-line cuts, inspect exact handle coordinates, and export or plot cuts into the active notebook.
 - **Colors**
   - Built-in perceptually uniform, scientific, and Igor colormaps, with a **Reverse?** toggle and live **Gamma** slider/spinbox (`gamma = 10^(slider/20)`).
   - **Interactive Colorbar + Histogram** sidebar (`pyqtgraph.HistogramLUTWidget`): drag the min/max handles directly on the intensity histogram to adjust contrast across all image panels, or toggle visibility via **Colorbar + Hist**.
@@ -116,6 +117,7 @@ win.fig.savefig('slice_xy.png', dpi=300)  # direct access to .fig, .ax, .im, .cb
   - **ROI Map**: inspect **Stats** or **Export** the interactive resizable/rotatable ROI drawn on each image.
   - **Color Map**: **Reset**, **Reverse Colormap**, **Scale to view**, **Change colormap**, or **Edit Color Map**.
   - **Open in Matplotlib**: open this image slice in a standalone Matplotlib window with matching colormap, levels, and axes.
+  - **Plot in Notebook**: append a new code cell (with pre-rendered PNG output and editable Matplotlib code) for this slice or line profile into the active Jupyter notebook.
   - Export images and line cuts via `pyqtgraph`'s export menu.
 
 ### Editing Colormaps
@@ -143,4 +145,4 @@ See the `examples/` folder for example scripts and a Jupyter notebook.
 - [ ] Export custom colormaps to matplotlib
 - [ ] Import common multidimensional data files (HDF5)
 - [ ] Layout management
-- [ ] Arbitrary line cuts in multidimensional data
+- [x] Arbitrary line cuts in multidimensional data (`cubeslicer`, Info tab → **Open in CubeSlicer**)

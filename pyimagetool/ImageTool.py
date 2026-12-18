@@ -356,11 +356,12 @@ class ImageTool(QtWidgets.QWidget):
         # Derivative tab: 2D second derivative / curvature
         self.tabs_widget.derivative_tab.derivative_request.connect(self.set_derivative)
 
-        # Info tab: save the whole processed cube + open slice in Matplotlib
+        # Info tab: save the whole processed cube + Matplotlib + CubeSlicer
         self._mpl_windows = []
         self.tabs_widget.info_tab.export_cube_request.connect(self.export_cube_dialog)
         self.tabs_widget.info_tab.set_mpl_slices(list(self.pg_win.imgs.keys()))
         self.tabs_widget.info_tab.mpl_slice_request.connect(self.open_matplotlib)
+        self.tabs_widget.info_tab.cubeslicer_request.connect(self.open_cubeslicer)
         for _k, _img_ax in self.pg_win.imgs.items():
             _img_ax.mpl_request.connect(partial(self.open_matplotlib, _k))
             _img_ax.nb_request.connect(partial(self.plot_in_notebook, _k))
@@ -1071,6 +1072,27 @@ class ImageTool(QtWidgets.QWidget):
             win.show()
         self.status_bar.showMessage(f"Opened Matplotlib window for {key}")
         return win
+
+    # ------------------------------------------------------------------
+    # [IEX] Open the current processed 3D cube in CubeSlicer
+    # ------------------------------------------------------------------
+    def open_cubeslicer(self):
+        """Open a new CubeSlicer window on this ImageTool's current processed
+        3D cube (including any active downsample/normalize/derivative/offset/
+        rotate/transpose transforms).
+
+        :return: class:`CubeSlicer` window managed by `pyimagetool.cubeslicer`
+        """
+        from pyimagetool.cubeslicer import cubeslicer
+
+        if self.data.ndim != 3:
+            msg = f"CubeSlicer requires 3D data (got {self.data.ndim}D)"
+            self.status_bar.showMessage(msg)
+            raise ValueError(msg)
+
+        slicer = cubeslicer.new(self.get_cube())
+        self.status_bar.showMessage(f"Opened {slicer.name} in CubeSlicer")
+        return slicer
 
     # ------------------------------------------------------------------
     # [IEX] Plot current 2D slice or 1D profile into a new Jupyter cell
