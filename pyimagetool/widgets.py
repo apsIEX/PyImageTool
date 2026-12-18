@@ -157,6 +157,8 @@ class InfoTab(QtWidgets.QWidget):
 
     # [IEX] user asked to save the whole processed cube (all transforms applied)
     export_cube_request = QtCore.Signal()
+    # [IEX] user asked to open a slice in an interactive Matplotlib window
+    mpl_slice_request = QtCore.Signal(str)
 
     def __init__(self, data: RegularDataArray, parent=None):
         super().__init__(parent)
@@ -196,19 +198,48 @@ class InfoTab(QtWidgets.QWidget):
             self.cursor_i.append(i_sb)
             self.cursor_c.append(c_sb)
 
-        # --- [IEX] whole-cube export -----------------------------------------
-        # Lives on Info because it concerns the cube as a whole rather than any
-        # one transform; the per-plot exporters stay in Plot_IT.
+        # --- [IEX] whole-cube export + Matplotlib slice window ---------------
+        # Lives on Info because it concerns exporting from the current view;
+        # individual image plots also expose "Open in Matplotlib" on right-click.
         self.export_group_box = QtWidgets.QGroupBox("Export")
-        self.export_layout = QtWidgets.QVBoxLayout()
+        self.export_layout = QtWidgets.QGridLayout()
         self.export_group_box.setLayout(self.export_layout)
         self.export_cube_button = QtWidgets.QPushButton("Save cube (.npz)")
         self.export_cube_button.setToolTip(
             "Save the whole cube with every transform applied, plus its "
             "coordinate scales and a record of the transforms")
         self.export_cube_button.clicked.connect(self.export_cube_request)
-        self.export_layout.addWidget(self.export_cube_button)
-        self.export_layout.addStretch(1)
+        self.export_layout.addWidget(self.export_cube_button, 0, 0, 1, 2)
+
+        self.mpl_slice_combo = QtWidgets.QComboBox()
+        self.mpl_slice_combo.setToolTip("Select which 2D image slice to open in Matplotlib")
+        self.mpl_slice_button = QtWidgets.QPushButton("Open in Matplotlib")
+        self.mpl_slice_button.setToolTip(
+            "Open the selected slice in an interactive Matplotlib window "
+            "with matching colormap, color levels, axes, and toolbar")
+        self.mpl_slice_button.clicked.connect(self._mpl_slice_clicked)
+        self.export_layout.addWidget(self.mpl_slice_combo, 1, 0)
+        self.export_layout.addWidget(self.mpl_slice_button, 1, 1)
+        self.export_layout.setRowStretch(2, 1)
+
+    def set_mpl_slices(self, slice_keys):
+        """Populate the slice selector with available 2D image keys (e.g. xy, xz, zy)."""
+        prev = self.mpl_slice_combo.currentText()
+        self.mpl_slice_combo.blockSignals(True)
+        self.mpl_slice_combo.clear()
+        for k in slice_keys:
+            self.mpl_slice_combo.addItem(str(k))
+        if prev in slice_keys:
+            self.mpl_slice_combo.setCurrentText(prev)
+        self.mpl_slice_combo.blockSignals(False)
+        has_img = len(slice_keys) > 0
+        self.mpl_slice_combo.setEnabled(has_img)
+        self.mpl_slice_button.setEnabled(has_img)
+
+    def _mpl_slice_clicked(self):
+        key = self.mpl_slice_combo.currentText()
+        if key:
+            self.mpl_slice_request.emit(key)
 
 
 class AxesTab(QtWidgets.QWidget):

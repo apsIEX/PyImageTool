@@ -356,8 +356,18 @@ class ImageTool(QtWidgets.QWidget):
         # Derivative tab: 2D second derivative / curvature
         self.tabs_widget.derivative_tab.derivative_request.connect(self.set_derivative)
 
-        # Info tab: save the whole processed cube
+        # Info tab: save the whole processed cube + open slice in Matplotlib
+        self._mpl_windows = []
         self.tabs_widget.info_tab.export_cube_request.connect(self.export_cube_dialog)
+        self.tabs_widget.info_tab.set_mpl_slices(list(self.pg_win.imgs.keys()))
+        self.tabs_widget.info_tab.mpl_slice_request.connect(self.open_matplotlib)
+        for _k, _img_ax in self.pg_win.imgs.items():
+            _img_ax.mpl_request.connect(partial(self.open_matplotlib, _k))
+            _img_ax.nb_request.connect(partial(self.plot_in_notebook, _k))
+        for _k, (_lp, _orient) in self.pg_win.lineplots.items():
+            _lp.vb.menu.addSeparator()
+            _nb_act = _lp.vb.menu.addAction('Plot in Notebook')
+            _nb_act.triggered.connect(partial(self.plot_in_notebook, _k))
 
         # Apply the initial bin-guide master state to the native BinningLines.
         # (No per-cursor position/binwidth wiring needed: BinningLine keeps its
@@ -973,3 +983,215 @@ class ImageTool(QtWidgets.QWidget):
             return None
         self.status_bar.showMessage(f'Saved {written}')
         return written
+
+    # ------------------------------------------------------------------
+    # [IEX] Open a 2D slice in an interactive Matplotlib window
+    # ------------------------------------------------------------------
+    _MPL_PLOT_ALIASES = {'img_main': 'xy', 'img_h': 'xz', 'img_v': 'zy'}
+
+    def open_matplotlib(self, plot='xy', match_view=False, colorbar=True,
+                        show=True, **kwargs):
+        """Open the current 2D image slice `plot` in an interactive Matplotlib
+        window reproducing the active colormap (incl. reverse/gamma), color
+        levels, coordinate axes, aspect lock, and slice metadata.
+
+        :param plot: image key ('xy', 'xz', 'zy', 'zt') or friendly alias
+            ('img_main', 'img_h', 'img_v')
+        :param match_view: if True, match the current zoomed x/y view range
+            instead of showing the full slice extent
+        :param colorbar: include a Matplotlib colorbar (default True)
+        :param show: immediately show the window (default True)
+        :return: class:`MplSliceWindow` (with `.fig`, `.ax`, `.im`, `.cbar`)
+        """
+        from pyimagetool.qtwidgets.MplSliceWindow import MplSliceWindow
+
+        key = self._MPL_PLOT_ALIASES.get(str(plot).lower(), str(plot).lower())
+        if key not in self.pg_win.imgs:
+            legal = list(self.pg_win.imgs.keys())
+            raise ValueError(f"plot {plot!r} is not an image in this ImageTool. Should be one of {legal}")
+
+        img_ax = self.pg_win.imgs[key]
+        ra = self.get(key)
+        lut = img_ax.img.lut if img_ax.img.lut is not None else img_ax.lut
+        levels = img_ax.img.levels
+
+        # Match locked aspect ratio if enabled (pyqtgraph ratio is px_x/px_y,
+        # Matplotlib aspect is px_y/px_x -> reciprocal). Checking ViewBox state
+        # handles both the Image context menu UI and programmatic setAspectLocked.
+        aspect = kwargs.pop('aspect', None)
+        if aspect is None:
+            pg_locked = img_ax.vb.state.get('aspectLocked', False)
+            if pg_locked:
+                try:
+                    pg_ratio = float(pg_locked)
+                    aspect = (1.0 / pg_ratio) if pg_ratio > 0 else 'equal'
+                except Exception:
+                    aspect = 'equal'
+            else:
+                aspect = 'auto'
+
+        xlim = kwargs.pop('xlim', None)
+        ylim = kwargs.pop('ylim', None)
+        if match_view and xlim is None and ylim is None:
+            vr = img_ax.vb.viewRange()
+            xlim, ylim = tuple(vr[0]), tuple(vr[1])
+
+        title = kwargs.pop('title', None)
+        if title is None:
+            shown = PGImageTool.coord_to_index.get(key, ())
+            fixed_parts = []
+            for a in range(self.data.ndim):
+                if a not in shown:
+                    pos = float(self.pg_win.cursor.pos[a].value)
+                    bw = float(self.pg_win.cursor.binwidth[a].value)
+                    if bw > float(self.data.delta[a]):
+                        fixed_parts.append(f"{self.data.dims[a]} = {pos:.4g} ± {bw/2.0:.3g}")
+                    else:
+                        fixed_parts.append(f"{self.data.dims[a]} = {pos:.4g}")
+            prefix = getattr(self, 'name', None) or ''
+            head = f"{prefix} ({key})" if prefix else key
+            title = f"{head}  |  " + ", ".join(fixed_parts) if fixed_parts else head
+
+        win = MplSliceWindow(
+            ra,
+            lut=lut,
+            levels=levels,
+            xlabel=str(ra.dims[0]),
+            ylabel=str(ra.dims[1]),
+            title=title,
+            aspect=aspect,
+            xlim=xlim,
+            ylim=ylim,
+            colorbar=colorbar,
+            **kwargs,
+        )
+        self._mpl_windows.append(win)
+        win.closed.connect(lambda w: self._mpl_windows.remove(w) if w in self._mpl_windows else None)
+        if show:
+            win.show()
+        self.status_bar.showMessage(f"Opened Matplotlib window for {key}")
+        return win
+
+    # ------------------------------------------------------------------
+    # [IEX] Plot current 2D slice or 1D profile into a new Jupyter cell
+    # ------------------------------------------------------------------
+    _NB_PLOT_ALIASES = {
+        'img_main': 'xy', 'img_h': 'xz', 'img_v': 'zy',
+        'prof_h': 'x', 'prof_v': 'y', 'prof_d': 'z',
+    }
+
+    def plot_in_notebook(self, plot='xy', match_view=True, colorbar=True,
+                         notebook_path=None, **kwargs):
+        """Append a new code cell (with pre-rendered PNG output and editable
+        Matplotlib code) for `plot` into the active Jupyter notebook.
+
+        :param plot: image key ('xy', 'xz', 'zy', 'zt'), profile key ('x', 'y',
+            'z', 't'), or friendly alias ('img_main', 'img_h', 'img_v',
+            'prof_h', 'prof_v', 'prof_d')
+        :param match_view: if True, preserve zoom if zoomed inside data bounds
+        :param colorbar: include a Matplotlib colorbar for 2D slices
+        :param notebook_path: optional explicit .ipynb path override
+        :return: status dict from pyimagetool.nbplot
+        """
+        from pyimagetool.nbplot import send_2d_to_notebook, send_1d_to_notebook
+
+        key = self._NB_PLOT_ALIASES.get(str(plot).lower(), str(plot).lower())
+        prefix = getattr(self, 'name', None) or 'imagetool'
+
+        if key in self.pg_win.imgs:
+            img_ax = self.pg_win.imgs[key]
+            ra = self.get(key)
+            lut = img_ax.img.lut if img_ax.img.lut is not None else img_ax.lut
+            levels = img_ax.img.levels
+
+            aspect = kwargs.pop('aspect', None)
+            if aspect is None:
+                pg_locked = img_ax.vb.state.get('aspectLocked', False)
+                if pg_locked:
+                    try:
+                        pg_ratio = float(pg_locked)
+                        aspect = (1.0 / pg_ratio) if pg_ratio > 0 else 'equal'
+                    except Exception:
+                        aspect = 'equal'
+                else:
+                    aspect = 'auto'
+
+            dx, dy = float(ra.delta[0]), float(ra.delta[1])
+            extent = [
+                float(ra.coord_min[0]) - dx / 2.0,
+                float(ra.coord_max[0]) + dx / 2.0,
+                float(ra.coord_min[1]) - dy / 2.0,
+                float(ra.coord_max[1]) + dy / 2.0,
+            ]
+
+            title = kwargs.pop('title', None)
+            if title is None:
+                shown = PGImageTool.coord_to_index.get(key, ())
+                fixed_parts = []
+                for a in range(self.data.ndim):
+                    if a not in shown:
+                        pos = float(self.pg_win.cursor.pos[a].value)
+                        bw = float(self.pg_win.cursor.binwidth[a].value)
+                        if bw > float(self.data.delta[a]):
+                            fixed_parts.append(f"{self.data.dims[a]} = {pos:.4g} ± {bw/2.0:.3g}")
+                        else:
+                            fixed_parts.append(f"{self.data.dims[a]} = {pos:.4g}")
+                head = f"{prefix} ({key})"
+                title = f"{head}  |  " + ", ".join(fixed_parts) if fixed_parts else head
+
+            view_range = img_ax.vb.viewRange() if match_view else None
+            res = send_2d_to_notebook(
+                np.asarray(ra.values).T,
+                ra.axes[0],
+                ra.axes[1],
+                extent,
+                lut=lut,
+                levels=levels,
+                xlabel=str(ra.dims[0]),
+                ylabel=str(ra.dims[1]),
+                title=title,
+                aspect=aspect,
+                xlim=kwargs.pop('xlim', None),
+                ylim=kwargs.pop('ylim', None),
+                view_range=view_range,
+                colorbar=colorbar,
+                source=f"{prefix} ({key})",
+                ra=ra,
+                notebook_path=notebook_path,
+            )
+            self.status_bar.showMessage(res['message'])
+            return res
+
+        if key in self.pg_win.lineplots_data:
+            x, y = self.get(key)
+            idx = PGImageTool.coord_to_index[key]
+            xlabel = str(self.data.dims[idx])
+            title = kwargs.pop('title', None)
+            if title is None:
+                fixed_parts = []
+                for a in range(self.data.ndim):
+                    if a != idx:
+                        pos = float(self.pg_win.cursor.pos[a].value)
+                        bw = float(self.pg_win.cursor.binwidth[a].value)
+                        if bw > float(self.data.delta[a]):
+                            fixed_parts.append(f"{self.data.dims[a]} = {pos:.4g} ± {bw/2.0:.3g}")
+                        else:
+                            fixed_parts.append(f"{self.data.dims[a]} = {pos:.4g}")
+                head = f"{prefix} ({key} profile)"
+                title = f"{head}  |  " + ", ".join(fixed_parts) if fixed_parts else head
+
+            res = send_1d_to_notebook(
+                x, y,
+                xlabel=xlabel,
+                ylabel='Intensity',
+                title=title,
+                xlim=kwargs.pop('xlim', None),
+                ylim=kwargs.pop('ylim', None),
+                source=f"{prefix} ({key})",
+                notebook_path=notebook_path,
+            )
+            self.status_bar.showMessage(res['message'])
+            return res
+
+        legal = list(self.pg_win.imgs.keys()) + list(self.pg_win.lineplots_data.keys())
+        raise ValueError(f"plot {plot!r} not found in this ImageTool. Should be one of {legal}")

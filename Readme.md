@@ -64,6 +64,7 @@ Cursor positions, binwidths, and aspect-ratio locks are preserved across transfo
 - **Info**
   - Cursor index and coordinate spinboxes for every displayed axis.
   - **Save cube (.npz)**: exports the full processed cube, its coordinate scales (`axis0`..`axisN-1`), `dims`, and a JSON record of the active transforms.
+  - **Open in Matplotlib**: pick any displayed 2D slice (`xy`, `xz`, `zy`, `zt`) and launch an interactive Matplotlib window (`MplSliceWindow`) with matching colormap/gamma, color levels, coordinate axes, aspect lock, colorbar, and toolbar (`tool.open_matplotlib(...)` / `tools.matplotlib(0, 'xy')`). Also available via right-click → **Open in Matplotlib** on any image panel.
 - **Colors**
   - Built-in perceptually uniform, scientific, and Igor colormaps, with a **Reverse?** toggle and live **Gamma** slider/spinbox (`gamma = 10^(slider/20)`).
   - **Interactive Colorbar + Histogram** sidebar (`pyqtgraph.HistogramLUTWidget`): drag the min/max handles directly on the intensity histogram to adjust contrast across all image panels, or toggle visibility via **Colorbar + Hist**.
@@ -96,6 +97,10 @@ tool.export_cube('processed_cube.npz')
 # Reload a saved cube directly into a new window or RegularDataArray
 ra = ra_from_npz('processed_cube.npz')
 tools.new('processed_cube.npz')
+
+# Open an equivalent interactive Matplotlib window for any displayed 2D slice
+win = tool.open_matplotlib('xy')          # or tools.matplotlib(0, 'xy')
+win.fig.savefig('slice_xy.png', dpi=300)  # direct access to .fig, .ax, .im, .cbar
 ```
 
 ## Quick Guide
@@ -110,6 +115,7 @@ tools.new('processed_cube.npz')
   - **Aspect Ratio**: lock/unlock aspect ratio.
   - **ROI Map**: inspect **Stats** or **Export** the interactive resizable/rotatable ROI drawn on each image.
   - **Color Map**: **Reset**, **Reverse Colormap**, **Scale to view**, **Change colormap**, or **Edit Color Map**.
+  - **Open in Matplotlib**: open this image slice in a standalone Matplotlib window with matching colormap, levels, and axes.
   - Export images and line cuts via `pyqtgraph`'s export menu.
 
 ### Editing Colormaps
@@ -133,8 +139,8 @@ See the `examples/` folder for example scripts and a Jupyter notebook.
 - [x] Multi-window management and cursor synchronization (`tools`)
 - [x] Color ROI: `Right click -> Color Map -> Scale to view`
 - [x] Export slices to Jupyter notebook: `tool.get('xy')`
+- [x] Create an equivalent matplotlib figure given a plot/image (`Right click -> Open in Matplotlib`, `tool.open_matplotlib('xy')`)
 - [ ] Export custom colormaps to matplotlib
 - [ ] Import common multidimensional data files (HDF5)
-- [ ] Create an equivalent matplotlib figure given a plot/image
 - [ ] Layout management
 - [ ] Arbitrary line cuts in multidimensional data

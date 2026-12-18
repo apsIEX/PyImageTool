@@ -259,6 +259,25 @@ class IT_container:
 
         return data, cursor_info, dim_y, dim_x
 
+    def matplotlib(self, IT_num, plot='xy', **kwargs):
+        """[IEX] Open a 2D slice of an ImageTool window in an interactive
+        Matplotlib window with matching colormap, levels, and axes.
+
+        :param IT_num: imagetool window number
+        :param plot: 'xy', 'xz', 'zy', 'zt' (or 'img_main', 'img_h', 'img_v')
+        :return: MplSliceWindow (access .fig, .ax, .im, .cbar)
+        """
+        return self.obj(IT_num).open_matplotlib(plot=plot, **kwargs)
+
+    def plot_in_notebook(self, IT_num, plot='xy', **kwargs):
+        """[IEX] Append a new cell plotting the current slice or profile from
+        an ImageTool window into the active Jupyter notebook.
+
+        :param IT_num: imagetool window number
+        :param plot: 'xy', 'xz', 'zy', 'zt', 'x', 'y', 'z' (or friendly aliases)
+        """
+        return self.obj(IT_num).plot_in_notebook(plot=plot, **kwargs)
+
     def synch(self,*tool_nums,**kwargs):
         """
         synchs the cursors for several tools based on tool_nums specified.

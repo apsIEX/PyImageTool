@@ -15,6 +15,8 @@ from pyimagetool.qtwidgets.RegionOfInterest import imgROI
 
 
 class ImageSlice(ImageBase):
+    mpl_request = QtCore.Signal()  # [IEX] open this slice in a Matplotlib window
+    nb_request = QtCore.Signal()   # [IEX] plot this slice in a new Jupyter cell
 
     def __init__(self, dat: RegularDataArray = None, **kwargs):
         """2D image view with extra features.
@@ -78,6 +80,15 @@ class ImageSlice(ImageBase):
         self.edit_cmap_action.triggered.connect(self.edit_cmap)
         self.cmap_menu.addAction(self.edit_cmap_action)
         self.menu.addMenu(self.cmap_menu)
+
+        # [IEX] Open current slice in an interactive Matplotlib window / Notebook
+        self.menu.addSeparator()
+        self.mpl_action = QtWidgets.QAction('Open in Matplotlib')
+        self.mpl_action.triggered.connect(self.mpl_request)
+        self.menu.addAction(self.mpl_action)
+        self.nb_action = QtWidgets.QAction('Plot in Notebook')
+        self.nb_action.triggered.connect(self.nb_request)
+        self.menu.addAction(self.nb_action)
 
         self.cmap_editor = QtWidgets.QWidget() #AP removed comment to run
         # everything that will happen in edit cmap comes from the Class CMapEditor
